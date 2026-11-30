@@ -111,7 +111,11 @@ function slimChannel(channel) {
   return { id, name, kind, guildId, guildName, parentName };
 }
 
-function askOnce({ model, archive, mode, turns, question, at, signal, onText, onStatus }) {
+/**
+ * One run of the helper: optional pieces of archive first, then a single request.
+ * Resolves with what Claude Code wrote; rejects with a BridgeError.
+ */
+function runBridge({ request, pieces = [], signal, onText = () => {}, onStatus = () => {} }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new BridgeError('cancelled'));
@@ -156,7 +160,6 @@ function askOnce({ model, archive, mode, turns, question, at, signal, onText, on
       } else if (message.type === 'result') {
         settle(resolve, {
           text: text.trim() ? text : message.text || '',
-          mode,
           usage: message.usage || null,
           model: message.model || null,
           lookups: message.lookups ?? lookups,
@@ -176,32 +179,49 @@ function askOnce({ model, archive, mode, turns, question, at, signal, onText, on
       settle(reject, error);
     });
 
-    onStatus(mode === 'full' ? 'Handing the archive to Claude Code…' : 'Starting Claude Code…');
     try {
-      if (mode === 'search') {
-        // The lookup tools run next to Claude Code, so they need the messages too.
-        for (const entry of archive.entries) {
-          let first = true;
-          for (let i = 0; i < entry.messages.length || first; i += ARCHIVE_CHUNK) {
-            const piece = { type: 'archive', messages: entry.messages.slice(i, i + ARCHIVE_CHUNK) };
-            if (first) piece.entry = { channel: slimChannel(entry.channel), label: entry.label };
-            first = false;
-            port.postMessage(piece);
-          }
-        }
-      }
-      port.postMessage({
-        type: 'ask',
-        mode,
-        model: model || null,
-        campaign: { name: archive.campaign.name, notes: '' },
-        system: buildSystem(archive, mode).map((block) => block.text).join('\n\n'),
-        prompt: buildPrompt(turns, question, at),
-      });
+      for (const piece of pieces) port.postMessage(piece);
+      port.postMessage(request);
     } catch (error) {
       settle(reject, new BridgeError('disconnected', String(error?.message || error)));
     }
   });
+}
+
+async function askOnce({ model, archive, mode, turns, question, at, signal, onText, onStatus }) {
+  onStatus(mode === 'full' ? 'Handing the archive to Claude Code…' : 'Starting Claude Code…');
+  const pieces = [];
+  if (mode === 'search') {
+    // The lookup tools run next to Claude Code, so they need the messages too.
+    for (const entry of archive.entries) {
+      let first = true;
+      for (let i = 0; i < entry.messages.length || first; i += ARCHIVE_CHUNK) {
+        const piece = { type: 'archive', messages: entry.messages.slice(i, i + ARCHIVE_CHUNK) };
+        if (first) piece.entry = { channel: slimChannel(entry.channel), label: entry.label };
+        first = false;
+        pieces.push(piece);
+      }
+    }
+  }
+  const request = {
+    type: 'ask',
+    mode,
+    model: model || null,
+    campaign: { name: archive.campaign.name, notes: '' },
+    system: buildSystem(archive, mode).map((block) => block.text).join('\n\n'),
+    prompt: buildPrompt(turns, question, at),
+  };
+  return { ...(await runBridge({ request, pieces, signal, onText, onStatus })), mode };
+}
+
+/**
+ * One question, one answer, no archive tools: used for building the catalog.
+ * @returns {Promise<{ text: string, usage: object|null }>}
+ */
+export function completeWithClaudeCode({ model, system, prompt, signal }) {
+  // Listing who and what is in a stretch of logs needs careful reading, not long deliberation;
+  // without a cap some models spend ten times the answer's length on thinking.
+  return runBridge({ request: { type: 'ask', mode: 'full', model: model || null, effort: 'low', maxThinkingTokens: 4000, system, prompt }, signal });
 }
 
 /**

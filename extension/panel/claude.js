@@ -51,6 +51,8 @@ About the records: messages appear in chronological order as "HH:MM Author: text
 
 const SEARCH_GUIDE = `This archive is too large to include in full, so you have two tools. search_messages finds messages by keyword; read_messages returns a continuous stretch of one channel (the latest messages, a date range, or the area around a moment). Searching finds mentions and reading gives you the surrounding scene, so use both, and look things up before answering questions about the campaign rather than relying on memory. Several lookups in a row are normal, and independent lookups can be requested together. The activity calendar below lists, for each channel, the days it was active and how many messages were posted that day, which helps you find sessions.`;
 
+const CATALOG_GUIDE = `This catalog was built from the archive, and corrected by the user in places. Use it to work out who or what a question refers to, to search under every name a thing goes by, and to notice how things connect. It is a guide, not a record: what happened is established by the messages, so check details there and cite messages, never the catalog. The bracketed figures say how often and between which dates each entry is mentioned.`;
+
 /** Decide how the campaign will be read for the next question. */
 export function chooseMode(archive, readMode, hardLimit = HARD_FULL_LIMIT_TOKENS) {
   const { tokens } = fullTranscript(archive);
@@ -68,6 +70,7 @@ export function buildSystem(archive, mode) {
   const parts = [`# Campaign: ${archive.campaign.name}`];
   const notes = (archive.campaign.notes || '').trim();
   if (notes) parts.push(`## Notes from the user about this campaign\n${notes}`);
+  if (archive.catalogText) parts.push(`## Catalog of people, places and things\n${CATALOG_GUIDE}\n\n${archive.catalogText}`);
   parts.push(`## What is archived\n${renderOverview(archive)}`);
   if (mode === 'full') {
     parts.push(`## The complete archive\nThe full text of every archived channel follows.\n\n${fullTranscript(archive).text}`);
@@ -152,6 +155,30 @@ export function createClient(apiKey, maxRetries = 2) {
   // The key belongs to the person using this browser and is stored only on
   // their machine, which is the situation this SDK option exists for.
   return new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries });
+}
+
+/**
+ * One question, one answer, no archive tools: used for building the catalog.
+ * @returns {Promise<{ text: string, usage: object }>}
+ */
+export async function completeWithApi({ apiKey, model, system, prompt, signal }) {
+  const params = {
+    model,
+    max_tokens: 32000,
+    thinking: { type: 'adaptive' },
+    output_config: { effort: 'low' }, // careful reading, not long deliberation
+    system,
+    messages: [{ role: 'user', content: prompt }],
+  };
+  if (MODELS_WITH_FALLBACK.has(model)) {
+    params.betas = [FALLBACK_BETA];
+    params.fallbacks = 'default';
+  }
+  const message = await createClient(apiKey).beta.messages.stream(params, { signal }).finalMessage();
+  if (message.stop_reason === 'refusal') throw new Error('Claude declined to read this part of the archive.');
+  const usage = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
+  addUsage(usage, message.usage);
+  return { text: message.content.filter((block) => block.type === 'text').map((block) => block.text).join(''), usage };
 }
 
 /** Check that a key works. Free: it only lists models. */

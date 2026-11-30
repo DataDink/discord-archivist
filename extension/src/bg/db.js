@@ -5,9 +5,10 @@
 //   messages   { channelId, key, ... }             key = zero-padded message id
 //   campaigns  { id, name, notes, createdAt }
 //   chats      { campaignId, turns, updatedAt }    the saved conversation per campaign
+//   catalogs   { campaignId, entities, through }   the catalog of people, places and things per campaign
 
 const DB_NAME = 'discord-archivist';
-const DB_VERSION = 1;
+const DB_VERSION = 2; // 2 added "catalogs"; existing data is kept
 
 let dbPromise = null;
 
@@ -21,6 +22,7 @@ function open() {
         if (!db.objectStoreNames.contains('messages')) db.createObjectStore('messages', { keyPath: ['channelId', 'key'] });
         if (!db.objectStoreNames.contains('campaigns')) db.createObjectStore('campaigns', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('chats')) db.createObjectStore('chats', { keyPath: 'campaignId' });
+        if (!db.objectStoreNames.contains('catalogs')) db.createObjectStore('catalogs', { keyPath: 'campaignId' });
       };
       request.onsuccess = () => {
         const db = request.result;
@@ -161,7 +163,7 @@ export async function deleteMessages(channelId) {
 
 export async function wipeAll() {
   const db = await open();
-  const stores = ['channels', 'messages', 'campaigns', 'chats'];
+  const stores = ['channels', 'messages', 'campaigns', 'chats', 'catalogs'];
   const tx = db.transaction(stores, 'readwrite');
   for (const s of stores) tx.objectStore(s).clear();
   await done(tx);

@@ -135,6 +135,7 @@ export async function deleteCampaign({ id }) {
   }
   await db.remove('campaigns', id);
   await db.remove('chats', id);
+  await db.remove('catalogs', id);
   await sync.scheduleWake();
   sync.notify();
 }
@@ -257,10 +258,44 @@ export async function setChat({ campaignId, turns }) {
   await db.put('chats', { campaignId, turns, updatedAt: Date.now() });
 }
 
+// ---- Catalog (people, places and things per campaign) ---------------------
+
+function emptyCatalog(campaignId) {
+  return { campaignId, entities: [], through: {}, dismissed: [], builtAt: null, updatedAt: null };
+}
+
+export async function getCatalog({ campaignId }) {
+  return (await db.get('catalogs', campaignId)) || emptyCatalog(campaignId);
+}
+
+/** Replace a campaign's catalog. The panel does the reading and merging; this only stores. */
+export async function setCatalog({ campaignId, entities, through, builtAt, dismissed }) {
+  if (!(await db.get('campaigns', campaignId))) throw new UserError('That campaign no longer exists.');
+  const record = {
+    campaignId,
+    entities: Array.isArray(entities) ? entities : [],
+    through: through && typeof through === 'object' ? through : {},
+    // Names that were reviewed and deliberately left out, so they aren't proposed again.
+    dismissed: Array.isArray(dismissed) ? dismissed.filter((d) => typeof d === 'string').slice(0, 5000) : [],
+    builtAt: builtAt ?? null,
+    updatedAt: Date.now(),
+  };
+  await db.put('catalogs', record);
+  return record;
+}
+
+export async function clearCatalog({ campaignId }) {
+  await db.remove('catalogs', campaignId);
+}
+
+export async function allCatalogs() {
+  return db.getAll('catalogs');
+}
+
 // ---- Backup import -------------------------------------------------------
 
 /** Step 1 of an import: campaigns and channel rows. Existing rows are kept. */
-export async function importMeta({ campaigns, channels }) {
+export async function importMeta({ campaigns, channels, catalogs }) {
   const existingCampaigns = new Set((await db.getAll('campaigns')).map((c) => c.id));
   for (const c of campaigns || []) {
     if (!c?.id || !c.name || existingCampaigns.has(c.id)) continue;
@@ -293,6 +328,19 @@ export async function importMeta({ campaigns, channels }) {
       threads: Array.isArray(c.threads) ? c.threads.filter((t) => isSnowflake(t?.id)).map((t) => ({ id: t.id, name: String(t.name || 'thread') })) : [],
     });
     added++;
+  }
+  // Catalogs come along too, for campaigns that don't already have one here.
+  for (const c of catalogs || []) {
+    if (!c || !existingCampaigns.has(c.campaignId) || !Array.isArray(c.entities)) continue;
+    if (await db.get('catalogs', c.campaignId)) continue;
+    await db.put('catalogs', {
+      campaignId: c.campaignId,
+      entities: c.entities.filter((e) => e && typeof e.name === 'string' && typeof e.id === 'string'),
+      through: c.through && typeof c.through === 'object' ? c.through : {},
+      dismissed: Array.isArray(c.dismissed) ? c.dismissed.filter((d) => typeof d === 'string') : [],
+      builtAt: Number(c.builtAt) || null,
+      updatedAt: Number(c.updatedAt) || Date.now(),
+    });
   }
   return { added };
 }

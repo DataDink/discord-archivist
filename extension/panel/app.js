@@ -4,17 +4,25 @@ import { h, icon } from './dom.js';
 import { onHostMessage, rpc, tellHost } from './rpc.js';
 import { changed, initStore, refreshLibrary, saveSettings, setTab, state, subscribe } from './store.js';
 import { createAskView } from './view-ask.js';
+import { createCatalogView } from './view-catalog.js';
 import { createLibraryView } from './view-library.js';
 import { createSettingsView } from './view-settings.js';
 
 const TABS = [
   { id: 'ask', label: 'Ask' },
+  { id: 'catalog', label: 'Catalog' },
   { id: 'library', label: 'Library' },
   { id: 'settings', label: 'Settings' },
 ];
 
 const app = document.getElementById('app');
 const views = { ask: createAskView(), library: createLibraryView(), settings: createSettingsView() };
+views.catalog = createCatalogView({
+  askAbout: (question) => {
+    setTab('ask');
+    views.ask.prefill(question);
+  },
+});
 
 const campaignSelect = h('select', {
   class: 'campaign-select',
@@ -46,6 +54,7 @@ app.append(
   ),
   tabBar,
   views.ask.el,
+  views.catalog.el,
   views.library.el,
   views.settings.el,
 );

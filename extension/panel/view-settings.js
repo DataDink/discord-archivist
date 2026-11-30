@@ -5,6 +5,7 @@ import { rpc } from './rpc.js';
 import { checkBridge, refreshLibrary, saveSettings, state } from './store.js';
 import { MODELS, describeError, testApiKey } from './claude.js';
 import { CC_MODELS } from './claude-code.js';
+import { forgetCatalogs } from './catalog.js';
 import { confirmDialog, exportDialog, toast } from './ui.js';
 
 const KEYS_URL = 'https://platform.claude.com/settings/keys';
@@ -147,8 +148,9 @@ export function subscriptionSetup() {
 
 async function buildBackup(report) {
   const { campaigns, channels } = await rpc('state');
+  const catalogs = await rpc('catalog.all');
   const parts = [
-    `{"format":"discord-archivist-backup","version":1,"exportedAt":${Date.now()},"campaigns":${JSON.stringify(campaigns)},"channels":${JSON.stringify(channels)},"messages":[`,
+    `{"format":"discord-archivist-backup","version":1,"exportedAt":${Date.now()},"campaigns":${JSON.stringify(campaigns)},"channels":${JSON.stringify(channels)},"catalogs":${JSON.stringify(catalogs)},"messages":[`,
   ];
   let count = 0;
   for (const channel of channels) {
@@ -181,7 +183,7 @@ async function importBackup(file, report) {
     throw new Error("That file isn't a Discord Archivist backup.");
   }
   report('Adding campaigns and channels…');
-  await rpc('import.meta', { campaigns: data.campaigns || [], channels: data.channels });
+  await rpc('import.meta', { campaigns: data.campaigns || [], channels: data.channels, catalogs: Array.isArray(data.catalogs) ? data.catalogs : [] });
   let stored = 0;
   for (let i = 0; i < data.messages.length; i += IMPORT_CHUNK) {
     const result = await rpc('import.messages', { messages: data.messages.slice(i, i + IMPORT_CHUNK) });
@@ -189,6 +191,7 @@ async function importBackup(file, report) {
     report(`Importing messages… ${formatCount(Math.min(i + IMPORT_CHUNK, data.messages.length))} of ${formatCount(data.messages.length)}`);
   }
   await rpc('import.finish', { channelIds: data.channels.map((c) => c.id) });
+  forgetCatalogs();
   await refreshLibrary();
   return stored;
 }
@@ -428,13 +431,14 @@ export function createSettingsView() {
             onclick: async () => {
               const ok = await confirmDialog({
                 title: 'Delete everything?',
-                body: 'All campaigns, archived messages and saved chats will be deleted from this computer. Nothing changes in Discord. Your API key and settings are kept.',
+                body: 'All campaigns, archived messages, catalogs and saved chats will be deleted from this computer. Nothing changes in Discord. Your API key and settings are kept.',
                 confirmLabel: 'Delete everything',
                 danger: true,
               });
               if (!ok) return;
               try {
                 await rpc('data.wipe');
+                forgetCatalogs();
                 await refreshLibrary();
                 toast('Archive deleted.');
               } catch (error) {

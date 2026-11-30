@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Discord Archivist",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "Archive the Discord channels you choose, slowly and locally, then ask Claude about your campaign from inside Discord.",
   "minimum_chrome_version": "120",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmn/p2JwxhQrrPKwBq2oVodKXvFWkAGLuEI89RJHr1vJOfWYDsFW4kZW/N+AzJSp/ttrKqNdwWRQfrbvt0zpKw3bgP6St1ygnpqcTeXIvZDWLInfcNetFTYrWsT3y7ZLXnk91IutcqbQ11be09SqW892J0ILbOjN4oor0YgeAJz0hkIMmNuESat8NwOclSUPwv/48Crap7sfzepqu51qcNoY2EezEzHPfa4QlxhriXKD312aTf9VvZqqcVeS91wXbDWjAFJJcZhBMYh48+0xDHE6H3MjLf0VkSqGk9l9P1K/w88nvYzHAF1Xa7/BpDceeh7Iyqf1vf03RyadX/LiSgwIDAQAB",

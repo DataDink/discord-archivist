@@ -98,7 +98,7 @@ function result(fields) {
 const prompt = await readStdin();
 const system = fs.readFileSync(flag('--system-prompt-file'), 'utf8');
 if (process.env.FAKE_CLAUDE_LOG) {
-  fs.appendFileSync(process.env.FAKE_CLAUDE_LOG, `${JSON.stringify({ args, prompt, system, cwd: process.cwd(), cwdEntries: fs.readdirSync(process.cwd()), hasApiKey: 'ANTHROPIC_API_KEY' in process.env, inherited: ['MCP_CONNECTION_NONBLOCKING', 'CLAUDECODE', 'CLAUDE_EFFORT', 'CLAUDE_CODE_SESSION_ID'].filter((name) => name in process.env), configDir: process.env.CLAUDE_CONFIG_DIR || null })}\n`);
+  fs.appendFileSync(process.env.FAKE_CLAUDE_LOG, `${JSON.stringify({ args, prompt, system, cwd: process.cwd(), cwdEntries: fs.readdirSync(process.cwd()), hasApiKey: 'ANTHROPIC_API_KEY' in process.env, inherited: ['MCP_CONNECTION_NONBLOCKING', 'CLAUDECODE', 'CLAUDE_EFFORT', 'CLAUDE_CODE_SESSION_ID'].filter((name) => name in process.env), configDir: process.env.CLAUDE_CONFIG_DIR || null, maxThinking: process.env.MAX_THINKING_TOKENS || null })}\n`);
 }
 
 emit({ type: 'system', subtype: 'init', model: flag('--model') ? `claude-fake-${flag('--model')}` : 'claude-fake-1', tools: [], mcp_servers: [] });
@@ -117,7 +117,31 @@ if (mode === 'slow') {
 }
 
 const searching = String(flag('--allowedTools') || '').includes('mcp__archive__search_messages');
-if (searching) {
+if (system.includes('reference catalog')) {
+  // Catalog building: reply with entries for what this portion of the logs mentions,
+  // wrapped in prose and a code fence the way a real reply sometimes is.
+  const entries = [];
+  const reviewing = prompt.includes('come up repeatedly in the logs but are not in the catalog') || prompt.includes('have no tags yet');
+  if (reviewing) {
+    // Review pass. Missing names: add Rikka, leave anything else out. Untagged entries: tag them.
+    const [missingPart, untaggedPart = ''] = prompt.split('have no tags yet');
+    if (missingPart.includes('come up repeatedly') && /^\d+\. Rikka \(\d+ messages?\)/m.test(missingPart)) {
+      entries.push({ name: 'Rikka', kind: 'npc', aliases: [], tags: ['smith'], summary: 'A smith who keeps disagreeing with the party.', links: [] });
+    }
+    for (const m of untaggedPart.matchAll(/^\d+\. (.+?) \((\w+)\)/gm)) entries.push({ name: m[1], kind: m[2], aliases: [], tags: [m[1].replace(/^The /, '').toLowerCase()], summary: '', links: [] });
+  } else {
+    const portion = prompt.slice(prompt.indexOf('of the logs:'));
+    if (/Baron/.test(portion)) entries.push({ name: 'The Baron', kind: 'npc', aliases: ['Baron', 'His Lordship'], tags: ['noble', 'Blackwater'], summary: 'Demands the amulet at Blackwater Keep.', links: [{ to: 'Blackwater Keep', relation: 'rules' }] });
+    if (/Blackwater Keep/.test(portion)) entries.push({ name: 'Blackwater Keep', kind: 'place', aliases: [], tags: ['castle', 'Blackwater'], summary: 'Where the party arrives at dusk.', links: [] });
+    if (/amulet/.test(portion)) entries.push({ name: 'The Amulet', kind: 'item', aliases: ['cursed amulet'], tags: ['cursed'], summary: 'Wanted by the Baron; said to be cursed.', links: [{ to: 'Carol', relation: 'hidden by' }] });
+    // Deliberately left without tags, so the review pass has something to tag.
+    if (/hermit/.test(portion)) entries.push({ name: 'The Hermit', kind: 'npc', aliases: ['hermit'], summary: 'Warned the party about the amulet.', links: [] });
+    if (prompt.includes('"name":"Carol"')) entries.push({ name: 'Carol', kind: 'player', aliases: [], summary: 'Hid the amulet in her boot.', links: [] });
+  }
+  const answer = `Here is the update for this portion.\n\n\`\`\`json\n${JSON.stringify({ entries }, null, 1)}\n\`\`\`\n`;
+  textMessage(answer, true);
+  result({ result: answer });
+} else if (searching) {
   textMessage('Let me check the archive.', true);
   const input = { query: 'amulet', limit: 5 };
   emit({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_fake_1', name: 'mcp__archive__search_messages', input }] }, parent_tool_use_id: null });

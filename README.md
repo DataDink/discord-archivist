@@ -59,8 +59,23 @@ Choose **Use an Anthropic API key instead** on the connect screen (or in Setting
 - **Add a channel**: go to the channel in Discord, open **Library**, click **Add to archive**, and pick or name a campaign. Threads and forum posts are added the same way (open the thread first). Threads found inside an archived channel are listed under it with an **Add** button.
 - **Campaigns** group channels. The Archivist reads one campaign at a time; switch with the picker in the header. Each campaign has a **Notes** box for things the logs don't say (who plays whom, the setting).
 - **Ask**: answers cite their sources as chips like `#session-logs 2024-03-12 19:42`; clicking one jumps Discord to that message.
+- **Catalog**: the campaign's players, characters, NPCs, places, factions, items and open plot threads, with the names each goes by and how they connect. See below.
 - **Back up / Restore** (Settings) moves an archive between people, so only one person in the group has to do the slow scan.
 - **Export** (per campaign) writes one plain-text transcript.
+
+## The catalog
+
+The Archivist answers better when it knows who is who. The **Catalog** tab builds that picture and keeps it current.
+
+- **Building it**: click **Build the catalog**. Claude reads the campaign once, in portions of about 20k tokens, and lists what it finds. Each entry has a kind, the other names it goes by, a few **tags** (what it is, its role, the group or family it belongs to, where it is found, its standing with the party), a short summary, and connections to other entries, most importantly which player plays which character. The tab shows how much will be read before you start, and progress is saved after every portion, so stopping loses nothing.
+- **Catching what was missed**: after reading, a local check looks for names that keep coming up in the logs but that no entry covers. It works on capitalisation alone and uses no Claude. Those names go to Claude with a few sample messages each, and it adds an entry, folds the name into an existing entry as an alias, or leaves it out. Entries without tags are tagged the same way. On an existing catalog, **Fill gaps** runs just this step, which costs far less than reading the logs again. Names Claude leaves out are remembered and not proposed again.
+- **Keeping it current**: when new messages are archived the tab says how many the catalog hasn't read, and **Update** reads only those.
+- **Correcting it**: edit, add or delete entries. Anything you edit is marked as checked by you and is not rewritten by later updates; they can only add new names, tags and connections to it.
+- **What it does for answers**: the catalog is sent with every question, with an index of the tags several entries share ("vampire: Annie Drakulya, Helen, Drakulya line"). The Archivist can recognise someone from a loose description, look things up under every name an entry goes by, and use the mention counts and dates (worked out locally) to see where in the logs to look. It is told to treat the catalog as a guide and to cite the messages, not the catalog. A very large catalog keeps full entries for the most-mentioned and lists the rest by name and tags.
+- **Cost**: building reads the whole campaign once, so the reading costs about what one whole-archive question does, plus the entries Claude writes; updates and gap-filling are small. Catalog requests run with light thinking. On a small sample with Haiku 4.5 that cut the output from about 17,000 tokens to about 2,000 with an equally good catalog; it has not been measured on a full campaign.
+- **Which to use on a thin catalog**: **Fill gaps** adds recurring figures quickly but describes them only from a few sample messages. **Rebuild** reads everything again and gives the fullest entries; anything you edited or added yourself is kept.
+
+The people who post in the archived channels are listed as players automatically, without asking Claude.
 
 ## How it behaves toward Discord
 
@@ -91,11 +106,12 @@ extension/                 the extension (this folder is what gets loaded and zi
   manifest.json
   background.js            service worker: wiring, message router
   src/bg/                  db.js (IndexedDB) · discord.js (paced fetcher) · sync.js (scan engine) · library.js (campaign/channel operations)
-  src/shared/              snowflake.js · messages.js · transcript.js · search.js   (pure logic, unit-tested)
+  src/shared/              snowflake.js · messages.js · transcript.js · search.js · catalog.js   (pure logic, unit-tested)
   content/content.js       runs in the Discord tab: launcher, panel host, same-origin fetch helper
   panel/                   the Archivist UI (an extension page shown in an iframe)
     app.js store.js rpc.js view-ask.js view-library.js view-settings.js
     archive.js             in-memory campaign, lookup tools, citation resolution
+    catalog.js view-catalog.js   building, storing and browsing the campaign catalog
     claude-code.js         answering through the subscription (talks to the bridge)
     claude.js              answering with an API key (official SDK); shared prompt
     markdown.js dom.js ui.js panel.css
@@ -135,6 +151,7 @@ The end-to-end test needs a Chrome that can load unpacked extensions from the co
 - Images and attachments aren't downloaded; only their file names are kept.
 - Server nicknames aren't fetched (it would cost extra requests); authors appear under their display names. Use the campaign notes to say who plays whom.
 - Search is keyword-based, not semantic.
+- The catalog is only as good as the logs and the model reading them. Mention counts come from matching names in the text, so a very common word used as an alias will overcount.
 
 ## License
 

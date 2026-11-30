@@ -52,7 +52,7 @@ function makeMessages(channelId, count, startIso) {
       timestamp: new Date(ts).toISOString(),
       edited_timestamp: null,
       author,
-      content: i < SCRIPTED.length ? SCRIPTED[i] : `Session ${session + 1} note ${i}: the party discusses plan number ${i}.`,
+      content: i < SCRIPTED.length ? SCRIPTED[i] : `Session ${session + 1} note ${i}: the party discusses plan number ${i}.${i % 25 === 7 ? ' Rikka the smith disagrees.' : ''}`,
       mentions: [],
       attachments: [],
       embeds: [],
@@ -256,6 +256,14 @@ export async function startMockServer() {
         res.writeHead(429, { ...headers, 'retry-after': '30' });
         res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'This request would exceed your organization rate limit of 30,000 input tokens per minute.' } }));
         return;
+      }
+      if (typeof body.system === 'string' && body.system.includes('reference catalog')) {
+        // Catalog building through the API-key path.
+        const entries = [
+          { name: 'The Baron', kind: 'npc', aliases: ['Lord of the Keep'], tags: ['noble', 'appeased'], summary: 'A summary from a later reading that must not replace a corrected one.', links: [] },
+          { name: 'Return of the amulet', kind: 'thread', aliases: [], tags: ['resolved'], summary: 'The party returned the amulet in session 8.', links: [{ to: 'The Baron', relation: 'involves' }] },
+        ];
+        return sse(res, messageEvents(body.model, [{ type: 'text', text: JSON.stringify({ entries }) }], 'end_turn'));
       }
       const last = body.messages[body.messages.length - 1];
       const hasToolResult = Array.isArray(last.content) && last.content.some((b) => b.type === 'tool_result');

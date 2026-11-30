@@ -92,6 +92,22 @@ export function buildArchive(campaign, entries) {
   };
 }
 
+let loaded = null; // the most recently loaded campaign archive
+
+/**
+ * Load a campaign's archive, reusing the last one while nothing about it changed.
+ * @param {object} campaign
+ * @param {Array<object>} allChannels  every archived channel (the campaign's ready ones are picked out)
+ */
+export async function ensureArchive(campaign, allChannels, onProgress) {
+  const channels = readyChannels(allChannels, campaign.id);
+  const signature = `${campaign.id}|${campaign.name}|${campaign.notes || ''}|${archiveSignature(channels)}`;
+  if (loaded && loaded.signature === signature) return loaded.archive;
+  const archive = await loadArchive(campaign, channels, onProgress);
+  loaded = { signature, archive };
+  return archive;
+}
+
 // ---- Text for Claude --------------------------------------------------------
 
 function overviewLine(entry) {
@@ -166,7 +182,8 @@ function clip(text, max) {
   return text.length > max ? `${text.slice(0, max)} ...[message shortened]` : text;
 }
 
-function getIndex(archive) {
+/** The search index for an archive, built on first use. */
+export function getIndex(archive) {
   if (!archive.cache.index) {
     const docs = [];
     const meta = [];

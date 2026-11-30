@@ -95,6 +95,9 @@ const rpc = (name, args) => panelFrame().evaluate((n, a) => chrome.runtime.sendM
 const historyRequests = () => server.log.discord.filter((r) => r.path.includes('/messages'));
 const posts = () => server.log.anthropic.filter((r) => r.method === 'POST' && r.path.startsWith('/v1/messages'));
 const argAfter = (run, name) => run.args[run.args.indexOf(name) + 1];
+const chatRuns = () => fakeRuns().filter((run) => !run.system.includes('reference catalog'));
+const catalogRuns = () => fakeRuns().filter((run) => run.system.includes('reference catalog'));
+const catalogOf = async () => rpc('catalog.get', { campaignId: (await rpc('state')).campaigns[0].id });
 async function askInPanel(text) {
   await panelFrame().type('.composer textarea', text);
   await panelFrame().focus('.composer textarea');
@@ -296,6 +299,56 @@ try {
   await shot('05b-ask-subscription');
   await gotoChannel(CH_LOGS);
 
+  // ------------------------------------------------------------------------
+  step('Catalog: Claude reads the campaign once and lists who and what is in it');
+  await clickByText('.tab', 'Catalog');
+  await waitFor(async () => /A catalog for Curse of the Amulet/.test(await panelText()), { what: 'the catalog introduction' });
+  check(/Claude will read 288 messages in 1 part/.test(await panelText()), 'the cost of building is shown before anything is read', await panelText());
+  check(catalogRuns().length === 0, 'opening the tab asks Claude nothing');
+  await shot('05c-catalog-intro');
+  await clickByText('button', 'Build the catalog');
+  await waitFor(async () => /Up to date with the archive/.test(await panelText()), { what: 'the catalog to be built', timeout: 40000 });
+  const built = await catalogOf();
+  const named = (name) => built.entities.find((e) => e.name === name);
+  check(['Alice', 'Bob', 'Carol'].every((n) => named(n)?.kind === 'player') && !named('DiceBot'), 'the people who post are listed as players (the dice bot is not)', built.entities.map((e) => `${e.kind}:${e.name}`));
+  check(named('The Baron')?.kind === 'npc' && named('The Baron').aliases.join() === 'His Lordship' && named('Blackwater Keep')?.kind === 'place' && named('The Amulet')?.kind === 'item', "entries from Claude's reply were added by kind (an alias that only repeats the name is dropped)", built.entities.map((e) => [e.kind, e.name, e.aliases]));
+  check(named('Carol').summary === 'Hid the amulet in her boot.' && named('The Baron').links[0].to === 'Blackwater Keep', 'existing players are filled in and connections are kept');
+  const catalogRun = catalogRuns()[0];
+  check(catalogRun.prompt.includes('{"name":"Alice","kind":"player"}') && catalogRun.prompt.includes('Portion 1 of 1 of the logs:') && catalogRun.prompt.includes('Bob: The Baron greets us coldly'), 'Claude was given the known players and the logs, in one request');
+  const reviewRuns = catalogRuns().slice(1);
+  check(catalogRuns().length === 3 && /1\. Rikka \(\d+ messages\)\n   \[#session-logs \d{4}-\d{2}-\d{2}\] \w+: Session 1 note 7/.test(reviewRuns[0].prompt), 'a name that keeps coming up but got no entry (Rikka) was found locally and put to Claude with sample messages', reviewRuns.map((r) => r.prompt.slice(-600)));
+  check(named('Rikka')?.kind === 'npc' && named('Rikka').tags.join() === 'smith', 'and was added to the catalog');
+  check(/1\. The Hermit \(npc\): Warned the party about the amulet\./.test(reviewRuns[1].prompt) && named('The Hermit').tags.join() === 'hermit', 'an entry that came back without tags was sent for tagging');
+  check(named('The Baron').tags.join() === 'noble,Blackwater', 'entries carry tags');
+  check(argAfter(catalogRun, '--effort') === 'low' && catalogRun.maxThinking === '4000' && argAfter(catalogRun, '--tools') === '', 'catalog building runs with light thinking and no tools');
+
+  const baronRow = await panelFrame().evaluate(() => {
+    const row = [...document.querySelectorAll('.entity-row')].find((r) => r.querySelector('.entity-name')?.textContent.startsWith('The Baron'));
+    const count = row?.querySelector('.entity-count')?.textContent;
+    row?.click();
+    return count;
+  });
+  check(Number(baronRow) >= 2, 'each entry shows how many messages mention it (counted locally)', baronRow);
+  await waitFor(async () => /rules Blackwater Keep/.test(await panelText()) && /Go to first/.test(await panelText()), { what: 'the expanded entry' });
+  await shot('05d-catalog-built');
+
+  await clickByText('.entity.open button', 'Edit');
+  await setValue('.entity-form textarea[aria-label="Summary"]', 'Baron Aldric Vey, lord of Blackwater Keep. Corrected by the GM.');
+  await clickByText('.entity-form button', 'Save');
+  await waitFor(async () => (await catalogOf()).entities.find((e) => e.name === 'The Baron')?.edited === true, { what: 'the corrected entry to be saved' });
+  check((await catalogOf()).entities.find((e) => e.name === 'The Baron').summary.startsWith('Baron Aldric Vey'), 'a correction is saved and marked as checked');
+
+  // The entry stays expanded after saving; expand it only if it is not.
+  await panelFrame().evaluate(() => {
+    if (!document.querySelector('.entity.open .entity-detail')) [...document.querySelectorAll('.entity-row')].find((r) => r.querySelector('.entity-name')?.textContent.startsWith('The Baron')).click();
+  });
+  await waitFor(() => panelFrame().evaluate(() => !!document.querySelector('.entity.open .entity-detail')), { what: 'the entry to be expanded' });
+  check(/checked by you/.test(await panelText()), 'the corrected entry is marked as checked by you');
+  await clickByText('.entity.open button', 'Ask about');
+  await waitFor(() => panelFrame().evaluate(() => document.querySelector('.composer textarea').value.includes('The Baron')), { what: 'the question to be filled in on the Ask tab' });
+  check(true, '"Ask about" opens the Ask tab with a question ready');
+  await setValue('.composer textarea', '');
+
   step('Ask through the subscription: large-archive mode uses the local lookup tools');
   await panelFrame().evaluate(() => chrome.storage.local.set({ readMode: 'search' }));
   await sleep(500);
@@ -304,7 +357,8 @@ try {
   const searched = await lastAnswer();
   check(/Let me check the archive\./.test(searched) && /After searching \(search_messages, read_messages\)/.test(searched) && /amulet/.test(searched), 'Claude Code reached the archive lookups and answered from a real search result', searched);
   check(/1 lookup/.test(await lastMeta()), 'the answer shows it used one lookup', await lastMeta());
-  const run2 = fakeRuns()[1];
+  const run2 = chatRuns()[1];
+  check(run2.system.includes('## Catalog of people, places and things') && /- The Baron \(also: His Lordship\) \{noble, Blackwater\}: Baron Aldric Vey, lord of Blackwater Keep\. Corrected by the GM\. rules Blackwater Keep\. \[\d+ mentions, /.test(run2.system) && /### Index by tag\n- Blackwater: /.test(run2.system), 'the Archivist is given the catalog, with aliases, tags, connections, mention counts and a tag index', run2.system.slice(run2.system.indexOf('## Catalog'), run2.system.indexOf('## Catalog') + 500));
   check(argAfter(run2, '--allowedTools') === 'mcp__archive__search_messages,mcp__archive__read_messages' && argAfter(run2, '--tools') === '', 'only the two archive lookups are allowed');
   check(!run2.system.includes('Bob: The Baron greets') && /Activity calendar/.test(run2.system), 'the transcript itself is not sent in this mode');
   check(run2.prompt.includes('Earlier in this conversation') && run2.prompt.includes(subQuestion) && run2.prompt.includes('demanded the amulet'), 'the earlier exchange is passed along');
@@ -349,6 +403,7 @@ try {
   check(String(first.headers['anthropic-beta']).includes('server-side-fallback-2026-07-01') && first.body.fallbacks === 'default' && first.body.betas === undefined, 'refusal fallback is enabled', { beta: first.headers['anthropic-beta'], fallbacks: first.body.fallbacks });
   check(first.body.model === 'claude-opus-5-5' && first.body.thinking?.type === 'adaptive' && first.body.output_config?.effort === 'medium' && first.body.stream === true, 'model, adaptive thinking, effort and streaming are set', { model: first.body.model, thinking: first.body.thinking, output_config: first.body.output_config });
   check(first.body.tools === undefined, 'no tools in whole-archive mode');
+  check(first.body.system.map((b) => b.text).join('\n').includes('## Catalog of people, places and things'), 'the catalog is included with API-key questions too');
   const systemText = first.body.system.map((b) => b.text).join('\n');
   check(systemText.includes('===== #session-logs (Test Server) =====') && systemText.includes('===== #lore (Test Server) ====='), 'both channels of the campaign are in the prompt');
   const logs = server.data.messages[CH_LOGS];
@@ -418,6 +473,24 @@ try {
   check(fresh.some((r) => r.path === `/api/v9/channels/${CH_LOGS}/messages?limit=100&after=${cursorBefore}`), 'the request asked only for messages after the last one stored', fresh.map((r) => r.path));
 
   // ------------------------------------------------------------------------
+  step('Catalog: an update reads only the new messages and keeps corrections');
+  await clickByText('.tab', 'Catalog');
+  await waitFor(async () => /5 new messages not read into the catalog yet/.test(await panelText()), { what: 'the catalog to notice the new messages', timeout: 40000 });
+  check(/Claude will read 5 messages in 1 part/.test(await panelText()), 'the update will read just the five new messages');
+  const postsBeforeUpdate = posts().length;
+  await clickByText('button', 'Update');
+  await waitFor(async () => /Up to date with the archive/.test(await panelText()), { what: 'the catalog update', timeout: 40000 });
+  const updateRequest = posts()[postsBeforeUpdate];
+  check(posts().length === postsBeforeUpdate + 1 && updateRequest.body.system.includes('reference catalog') && updateRequest.body.output_config?.effort === 'low', 'one request to Claude, through the API key, with light thinking');
+  const updatePrompt = updateRequest.body.messages[0].content;
+  check(updatePrompt.includes('Session 8 begins.') && !updatePrompt.includes('We arrive at Blackwater Keep') && updatePrompt.includes('"confirmed":true'), 'it was given only the new messages, plus the catalog so far with the correction marked');
+  const afterUpdate = await catalogOf();
+  const baronAfter = afterUpdate.entities.find((e) => e.name === 'The Baron');
+  check(baronAfter.summary.startsWith('Baron Aldric Vey') && baronAfter.aliases.includes('Lord of the Keep') && baronAfter.tags.includes('appeased'), 'the corrected entry kept its text and gained the new alias and tag', baronAfter);
+  check(afterUpdate.entities.some((e) => e.name === 'Return of the amulet' && e.kind === 'thread'), 'new entries were added');
+  await clickByText('.tab', 'Ask');
+
+  // ------------------------------------------------------------------------
   step('Persistence: reloading Discord keeps the archive and the conversation, with no rescan');
   const beforeReload = server.log.discord.length;
   await page.reload({ waitUntil: 'load' });
@@ -449,6 +522,7 @@ try {
   await waitFor(async () => /Ready: 1 campaign, 2 channels, 293 messages/.test(await panelText()), { what: 'the backup to be ready' });
   const backupText = await panelFrame().evaluate(() => fetch(document.querySelector('.dialog a[download]').href).then((r) => r.text()));
   const backup = JSON.parse(backupText);
+  check(backup.catalogs?.length === 1 && backup.catalogs[0].entities.some((e) => e.name === 'The Baron' && e.edited), 'the backup includes the catalog');
   check(backup.format === 'discord-archivist-backup' && backup.messages.length === 293 && !backupText.includes(API_KEY) && !backupText.includes(USER_TOKEN), 'the backup holds the archive and no credentials');
   const backupPath = path.join(outDir, 'backup.json');
   fs.writeFileSync(backupPath, backupText);
@@ -465,6 +539,8 @@ try {
   await waitFor(async () => /Imported 293 messages/.test(await panelText()), { what: 'the restore', timeout: 60000 });
   const restored = await rpc('state');
   check(restored.campaigns.length === 1 && restored.channels.length === 2, 'campaign and channels restored');
+  const restoredCatalog = await catalogOf();
+  check(restoredCatalog.entities.some((e) => e.name === 'The Baron' && e.edited) && restoredCatalog.entities.some((e) => e.name === 'Return of the amulet'), 'the catalog was restored with its corrections');
   check(restored.channels.find((c) => c.id === CH_LOGS).count === 264 && restored.channels.every((c) => c.initialDone && c.sync === 'idle'), 'restored channels are ready immediately', restored.channels.map((c) => [c.name, c.count, c.sync]));
   await sleep(4000);
   check(server.log.discord.length === beforeImport, 'restoring a backup makes no Discord requests');

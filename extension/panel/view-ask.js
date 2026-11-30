@@ -4,7 +4,8 @@ import { add, clear, formatCount, formatTokens, h, icon, timeAgo } from './dom.j
 import { rpc, tellHost } from './rpc.js';
 import { activeCampaign, channelsOf, checkBridge, claudeReady, saveSettings, scanProgress, setTab, state } from './store.js';
 import { renderMarkdown } from './markdown.js';
-import { archiveSignature, loadArchive, readyChannels, resolveCitation } from './archive.js';
+import { ensureArchive as loadCampaignArchive, readyChannels, resolveCitation } from './archive.js';
+import { catalogTextFor } from './catalog.js';
 import { MODELS, ask, chooseMode, describeError } from './claude.js';
 import { CC_FULL_LIMIT_TOKENS, askClaudeCode, describeBridgeError, prettyModel } from './claude-code.js';
 import { createKeyForm, subscriptionSetup } from './view-settings.js';
@@ -39,7 +40,6 @@ export function createAskView() {
   // One conversation per campaign: { turns, loaded, busy, controller, pendingNodes }
   const sessions = new Map();
   let shownKey = null;
-  let archiveCache = null;
   // Set when this API key couldn't send an archive whole; later questions go straight to searching.
   let fullRefusedFor = null;
 
@@ -259,13 +259,8 @@ export function createAskView() {
 
   // ---- Asking -------------------------------------------------------------------
 
-  async function ensureArchive(campaign, onProgress) {
-    const channels = readyChannels(state.lib.channels, campaign.id);
-    const signature = `${campaign.id}|${campaign.name}|${campaign.notes || ''}|${archiveSignature(channels)}`;
-    if (archiveCache && archiveCache.signature === signature) return archiveCache.archive;
-    const archive = await loadArchive(campaign, channels, onProgress);
-    archiveCache = { signature, archive };
-    return archive;
+  function ensureArchive(campaign, onProgress) {
+    return loadCampaignArchive(campaign, state.lib.channels, onProgress);
   }
 
   async function send(text) {
@@ -319,6 +314,8 @@ export function createAskView() {
         finishWith(h('div', { class: 'notice soft' }, h('p', null, 'The archived channels in this campaign have no messages yet, so there is nothing to consult.')));
         return;
       }
+      // The catalog of people, places and things, if this campaign has one.
+      archive.catalogText = await catalogTextFor(campaign.id, archive).catch(() => '');
       const viaSubscription = state.settings.backend !== 'api';
       const choice = chooseMode(archive, state.settings.readMode, viaSubscription ? CC_FULL_LIMIT_TOKENS : undefined);
       if (choice.mode === 'full' && fullRefusedFor === archive.signature) choice.mode = 'search';
@@ -532,5 +529,13 @@ export function createAskView() {
     if (gate() === 'chat' && state.tab === 'ask') input.focus();
   }
 
-  return { el, update, focus };
+  /** Put a question in the box (from the Catalog tab's "Ask about" button). */
+  function prefill(text) {
+    input.value = text;
+    autosize();
+    updateComposer();
+    setTimeout(focus, 0);
+  }
+
+  return { el, update, focus, prefill };
 }

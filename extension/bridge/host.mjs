@@ -225,9 +225,14 @@ async function ask(request, entries) {
   ];
   if (searching) args.push('--allowedTools', 'mcp__archive__search_messages,mcp__archive__read_messages');
   if (request.model) args.push('--model', String(request.model));
+  // How hard Claude should think. Reading tasks such as building the catalog ask for less.
+  if (['low', 'medium', 'high', 'max'].includes(request.effort)) args.push('--effort', request.effort);
 
   const [file, ...lead] = command;
-  child = spawn(file, quoteForShell([...lead, ...args], file), { ...spawnOptions(file), cwd: emptyDir, stdio: ['pipe', 'pipe', 'pipe'] });
+  const options = spawnOptions(file);
+  // Older models think to a fixed budget, not an effort level; cap it when asked.
+  if (Number.isInteger(request.maxThinkingTokens) && request.maxThinkingTokens >= 0) options.env.MAX_THINKING_TOKENS = String(request.maxThinkingTokens);
+  child = spawn(file, quoteForShell([...lead, ...args], file), { ...options, cwd: emptyDir, stdio: ['pipe', 'pipe', 'pipe'] });
 
   let result = null;
   let model = null;

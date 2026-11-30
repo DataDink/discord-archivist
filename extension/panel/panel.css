@@ -600,6 +600,121 @@ details.notes textarea {
   min-width: 0;
 }
 
+/* ---- Catalog ------------------------------------------------------------ */
+
+.catalog-list {
+  margin-top: 4px;
+}
+.catalog-list .section-title:first-child {
+  margin-top: 16px;
+}
+.entities {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.entity + .entity {
+  border-top: 1px solid var(--border);
+}
+.entity-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px 9px 8px;
+  background: none;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+}
+.entity-row:hover {
+  background: var(--surface-2);
+}
+.entity-row .chev {
+  margin-top: 4px;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+.entity.open .chev {
+  transform: rotate(90deg);
+}
+.entity-name {
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+}
+.entity-name .aka {
+  font-weight: 400;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.entity-summary {
+  font-size: 13px;
+  color: var(--text);
+  margin-top: 1px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.entity.open .entity-summary {
+  display: block;
+}
+.entity-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+}
+.tag {
+  font-size: 11.5px;
+  line-height: 17px;
+  padding: 0 7px;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  white-space: nowrap;
+}
+.entity-count {
+  flex: none;
+  margin-top: 2px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--muted);
+  background: var(--surface-2);
+  border-radius: 9px;
+  padding: 0 7px;
+  line-height: 18px;
+}
+.entity-detail {
+  padding: 0 12px 12px 29px;
+  font-size: 13px;
+}
+.entity-detail p {
+  margin: 0 0 8px;
+}
+.entity-links {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+}
+.entity-links li {
+  padding: 1px 0;
+}
+.entity-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+}
+.card .entity-form {
+  padding: 0;
+}
+
 /* ---- Ask ---------------------------------------------------------------- */
 
 .chat {

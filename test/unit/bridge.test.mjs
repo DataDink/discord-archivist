@@ -152,6 +152,22 @@ test('bridge answers a whole-archive question and locks Claude Code down', async
   assert.ok(!fs.existsSync(path.dirname(run.cwd)), 'the scratch folder is deleted afterwards');
 });
 
+test('bridge passes on a thinking effort and cap only when asked (used for catalog building)', async () => {
+  const system = 'You are building a reference catalog.';
+  const prompt = 'Catalog so far (one entry per line):\n{"name":"Carol","kind":"player"}\n\nPortion 1 of 1 of the logs:\n\n19:42 Bob: The Baron greets us coldly and demands the amulet.';
+  const light = await runHost([{ type: 'ask', mode: 'full', effort: 'low', maxThinkingTokens: 4000, system, prompt }]);
+  const run = light.runs[0];
+  assert.equal(run.args[run.args.indexOf('--effort') + 1], 'low');
+  assert.equal(run.maxThinking, '4000');
+  const reply = light.messages[light.messages.length - 1];
+  assert.equal(reply.type, 'result');
+  assert.deepEqual(JSON.parse(/```json\n([\s\S]*?)```/.exec(reply.text)[1]).entries.map((e) => e.name), ['The Baron', 'The Amulet', 'Carol']);
+
+  const plain = await runHost([{ type: 'ask', mode: 'full', effort: 'ludicrous', maxThinkingTokens: 'lots', system: 's', prompt: 'p' }]);
+  assert.ok(!plain.runs[0].args.includes('--effort'), 'an unknown effort level is ignored');
+  assert.equal(plain.runs[0].maxThinking, null);
+});
+
 test('bridge search mode: Claude Code reaches the archive tools through MCP', async () => {
   const entries = sampleEntries();
   const { messages, runs } = await runHost([
