@@ -1,0 +1,143 @@
+# Discord Archivist
+
+A Chrome extension that archives the Discord channels you choose, slowly and locally, and adds an **Archivist** panel to Discord where you can ask Claude about your campaign: what happened, who said what, what's unresolved, what to run next.
+
+Built for a tabletop group that logs sessions in Discord. It needs no Discord bot and no server, and it answers with your existing Claude subscription.
+
+## Install
+
+The shareable build is `dist/discord-archivist-v<version>.zip` (create it with `npm run zip`). It contains one folder with a `HOW TO INSTALL.txt` inside. In short:
+
+1. Unzip somewhere permanent.
+2. `chrome://extensions` → turn on **Developer mode** → **Load unpacked** → pick the folder.
+3. A welcome page opens with the remaining steps (open Discord, connect Claude, add a channel, ask).
+
+To run straight from this repo, load the `extension/` folder the same way. The extension needs no build step.
+
+## Connecting Claude
+
+There are two ways to answer questions. The first is the default; switch any time in **Settings → Answer with**.
+
+### Your Claude subscription, through Claude Code (default)
+
+No API key and no Console organization. The panel talks to a small helper on your computer, which runs the Claude Code you already have installed and signed in.
+
+You need Claude Code (installed, signed in with your Claude account) and Node.js. Then run the one-time setup:
+
+```bash
+node extension/bridge/install.mjs        # or double-click "Install on Mac.command" / "Install on Windows.bat" in that folder
+```
+
+The Archivist panel notices on its own and connects. To remove it: `node extension/bridge/install.mjs --uninstall`.
+
+What the setup creates:
+
+- `~/.discord-archivist/` with a launcher script and a small config (where `claude` and `node` are).
+- One registration file in each installed Chromium-family browser's `NativeMessagingHosts` folder, naming this extension as the only one allowed to start the helper.
+
+What happens on each question:
+
+- Chrome starts `bridge/host.mjs`, which runs `claude -p` with **every built-in tool switched off** (no file, shell or web access), in an empty temporary folder, with session saving off and your personal Claude Code settings, hooks and instructions ignored.
+- Small campaigns are handed over whole. For large ones, Claude Code is given just two lookup tools over the archive (`bridge/archive-mcp.mjs`, the same search code the panel uses).
+- The answer streams back to the panel, the temporary folder is deleted, and the helper exits.
+- The helper never reads or handles your Claude sign-in; Claude Code uses its own login as it does in a terminal. Questions count toward your plan's usage limits like any other Claude Code use.
+
+A note on sharing: Anthropic's terms let you sign in to Claude Code with your own subscription and run it yourself, which is all this does. They do not let third-party products offer Claude.ai login or route requests through subscription credentials. This tool never touches credentials and each person runs their own Claude Code, but whether a tool passed between friends counts as a "product" is not something the published terms settle. If anyone in the group is unsure, the API key option below is the unambiguous route.
+
+### An Anthropic API key
+
+Choose **Use an Anthropic API key instead** on the connect screen (or in Settings) and paste a key from platform.claude.com. Requests go straight from the browser to `api.anthropic.com` using the official Anthropic SDK (bundled in `extension/vendor/`). This is pay-as-you-go and billed separately from a Claude.ai subscription. The default model is Claude Opus 5.5; Sonnet 5.5, Haiku 5.5 and Fable 5.2 are selectable, and a refusal fallback is enabled on the models that support it.
+
+### Either way
+
+- **Small campaigns are read whole; large campaigns are searched.** "Automatic" switches at roughly 100k tokens; you can force either in Settings. If a whole-archive request is refused (too large for the model, or an API account's per-minute limit), the Archivist searches instead and says so.
+- Each answer shows how it was produced (model, whole archive or number of lookups, tokens in and out).
+
+## Using it
+
+- **Open it**: a small book tab sits on the right edge of Discord (drag it up or down), or click the toolbar icon.
+- **Add a channel**: go to the channel in Discord, open **Library**, click **Add to archive**, and pick or name a campaign. Threads and forum posts are added the same way (open the thread first). Threads found inside an archived channel are listed under it with an **Add** button.
+- **Campaigns** group channels. The Archivist reads one campaign at a time; switch with the picker in the header. Each campaign has a **Notes** box for things the logs don't say (who plays whom, the setting).
+- **Ask**: answers cite their sources as chips like `#session-logs 2024-03-12 19:42`; clicking one jumps Discord to that message.
+- **Back up / Restore** (Settings) moves an archive between people, so only one person in the group has to do the slow scan.
+- **Export** (per campaign) writes one plain-text transcript.
+
+## How it behaves toward Discord
+
+The whole point is to be a quiet guest.
+
+| Rule | Detail |
+| --- | --- |
+| Only what you add | No listing of servers or channels. Adding a channel costs 1 to 3 small lookups (channel, server name once, thread parent). |
+| One request at a time | A single queue. Nothing runs in parallel, ever. |
+| Slow on purpose | One history request about every 3 seconds (6 in "extra gentle"), with jitter. Each returns up to 100 messages, so roughly 2,000 messages a minute. |
+| Scan once | History is fetched oldest to newest with one cursor per channel. Later checks ask only for messages after the last one stored. Stored messages are never re-requested unless you choose **Rescan**. |
+| Light refresh | About hourly while Discord is open (one request per channel), or when you click **Check for new**. Can be turned off. |
+| Backs off | Obeys rate-limit headers. On a 429 it waits at least 30 seconds (twice what Discord asked, plus margin), then continues at half speed; three in a row pauses for 15 minutes. |
+| Stops on trouble | A lost sign-in pauses everything. "No access" or repeated server errors stop that channel until you retry. |
+| Read-only | Only `GET` requests for a channel, its messages, or a server's name are possible; the content script refuses any other path. |
+
+## Privacy and terms
+
+- The archive lives in the browser's local storage for this extension. The Discord sign-in token is noticed from requests the Discord web app already makes, kept in memory only, and sent only to `discord.com`.
+- Asking a question sends archive text, which includes other people's messages, to Anthropic (through Claude Code, or directly with your API key). Tell your group.
+- On the subscription path, the question and archive text pass through a private temporary folder on your computer for the length of one answer and are then deleted. On the API-key path, the key is stored in Chrome's local extension storage (not encrypted) and sent only to Anthropic.
+- Discord's terms don't allow automated use of a personal account. This tool is read-only and deliberately slow, but that is courtesy, not permission. A bot added by the server owner is the sanctioned route.
+
+## Layout
+
+```
+extension/                 the extension (this folder is what gets loaded and zipped)
+  manifest.json
+  background.js            service worker: wiring, message router
+  src/bg/                  db.js (IndexedDB) · discord.js (paced fetcher) · sync.js (scan engine) · library.js (campaign/channel operations)
+  src/shared/              snowflake.js · messages.js · transcript.js · search.js   (pure logic, unit-tested)
+  content/content.js       runs in the Discord tab: launcher, panel host, same-origin fetch helper
+  panel/                   the Archivist UI (an extension page shown in an iframe)
+    app.js store.js rpc.js view-ask.js view-library.js view-settings.js
+    archive.js             in-memory campaign, lookup tools, citation resolution
+    claude-code.js         answering through the subscription (talks to the bridge)
+    claude.js              answering with an API key (official SDK); shared prompt
+    markdown.js dom.js ui.js panel.css
+  bridge/                  the Claude Code bridge (plain Node.js, no dependencies)
+    install.mjs            one-time setup / --uninstall
+    host.mjs               started by Chrome per question; runs `claude -p`
+    archive-mcp.mjs        the two archive lookup tools, as an MCP server
+  vendor/anthropic-sdk.js  official SDK, bundled unmodified (npm run vendor)
+  welcome/                 first-run page
+scripts/                   vendor-sdk · make-icons · make-zip
+test/unit/                 node --test (shared logic, and the bridge against a stand-in for Claude Code)
+test/bridge/               fake-claude.mjs (the stand-in) · real-smoke.mjs (optional check against your real Claude Code)
+test/e2e/                  real extension in Chrome for Testing against a mock Discord, a mock Claude API and the stand-in
+```
+
+## Developing
+
+```bash
+npm install          # dev tools only (SDK for bundling, esbuild, puppeteer-core)
+npm test             # unit tests
+npm run test:e2e     # end-to-end, about 3 minutes (the scan really is that slow); screenshots land in test/e2e/output/
+npm run vendor       # re-bundle the Anthropic SDK after upgrading it
+npm run zip          # build dist/discord-archivist-v<version>.zip
+
+node test/bridge/real-smoke.mjs                                   # two short questions through your real Claude Code (uses a little plan usage)
+node test/bridge/real-smoke.mjs ~/.discord-archivist/bridge-host.sh   # the same through the installed launcher, with a bare environment like Chrome's
+```
+
+The end-to-end test needs a Chrome that can load unpacked extensions from the command line (Chrome for Testing: `npx @puppeteer/browsers install chrome@stable`, or set `CHROME_PATH`). It never contacts the real Discord or Anthropic and never uses a real sign-in.
+
+## Known limits
+
+- Works in the Discord **web** app in Chrome, not the desktop app.
+- The subscription path needs Claude Code and Node.js on the same computer. It is verified on macOS; the Windows and Linux setup paths are written but have not been run.
+- Edits and deletions made after a message was archived aren't picked up (use **Rescan** on a channel if that matters).
+- A forum channel can't be added as a whole; add its posts individually.
+- Images and attachments aren't downloaded; only their file names are kept.
+- Server nicknames aren't fetched (it would cost extra requests); authors appear under their display names. Use the campaign notes to say who plays whom.
+- Search is keyword-based, not semantic.
+
+## License
+
+Public domain, under [The Unlicense](LICENSE). Use it for anything.
+
+The one exception is `extension/vendor/anthropic-sdk.js`: that is Anthropic's SDK, bundled unmodified, and it stays under its own license (`extension/vendor/anthropic-sdk.LICENSE.txt`).

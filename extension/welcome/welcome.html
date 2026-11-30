@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Discord Archivist is installed</title>
+    <link rel="icon" href="../icons/icon32.png" />
+    <link rel="stylesheet" href="welcome.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <img src="../icons/icon128.png" width="64" height="64" alt="" />
+        <div>
+          <h1>Discord Archivist is installed</h1>
+          <p class="lede">Five steps and you can ask Claude about your campaign from inside Discord.</p>
+        </div>
+      </header>
+
+      <ol class="steps">
+        <li>
+          <h2>Open Discord in this browser</h2>
+          <p>The Archivist lives inside the Discord web app, not the desktop app.</p>
+          <p><a class="button" href="https://discord.com/channels/@me" target="_blank" rel="noopener">Open Discord</a></p>
+        </li>
+        <li>
+          <h2>Click the book tab on the right edge</h2>
+          <p>A small tab with a book icon sits on the right side of Discord. Click it to open the Archivist. You can drag the tab up or down if it is in the way, and the toolbar icon does the same thing.</p>
+        </li>
+        <li>
+          <h2>Connect Claude</h2>
+          <p>
+            The Archivist answers with your Claude subscription, through
+            <a href="https://claude.com/claude-code" target="_blank" rel="noopener">Claude Code</a> on this computer. No API key is needed. The panel shows a short one-time setup: run the installer in this extension’s <strong>bridge</strong> folder, and make sure Claude Code is installed and signed in.
+          </p>
+          <p class="note">The installer needs <a href="https://nodejs.org" target="_blank" rel="noopener">Node.js</a>. Questions count toward your plan’s usage limits, the same as using Claude Code yourself. Prefer an Anthropic API key? The same screen has a link for that.</p>
+        </li>
+        <li>
+          <h2>Add a channel</h2>
+          <p>In Discord, go to a channel your group uses for session logs. In the Archivist, open <strong>Library</strong> and click <strong>Add to archive</strong>. Name the campaign it belongs to. Add as many channels to a campaign as you like.</p>
+          <p class="note">The first scan is slow on purpose, roughly 2,000 messages a minute, so it never hammers Discord. It only happens once per channel. Leave a Discord tab open and carry on as usual.</p>
+        </li>
+        <li>
+          <h2>Ask</h2>
+          <p>When the scan finishes, switch to <strong>Ask</strong>. Try “Recap our most recent session” or “What plot threads are still unresolved?” Dates in the answers are links that jump to the original message.</p>
+        </li>
+      </ol>
+
+      <section class="plain">
+        <h2>Good to know</h2>
+        <ul>
+          <li><strong>It only reads what you add.</strong> Nothing is archived until you choose a channel, and it never posts, reacts, or changes anything in Discord.</li>
+          <li><strong>Your archive stays on this computer.</strong> When you ask a question, the relevant archive text is sent to Anthropic so Claude can answer, through Claude Code or with your API key. It is sent nowhere else.</li>
+          <li><strong>Tell your group.</strong> The archive contains other people’s messages. Let them know you are keeping one and using Claude with it.</li>
+          <li><strong>Use at your own discretion.</strong> Discord’s terms do not allow automated use of a personal account. The Archivist reads slowly and backs off whenever Discord asks, but that is a courtesy, not permission.</li>
+        </ul>
+      </section>
+    </main>
+  </body>
+</html>

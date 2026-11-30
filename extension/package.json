@@ -1,0 +1,6 @@
+{
+  "name": "discord-archivist-extension",
+  "private": true,
+  "type": "module",
+  "description": "Chrome ignores this file. It only tells Node.js (used by the optional Claude Code bridge in ./bridge) that the .js files here are ES modules."
+}

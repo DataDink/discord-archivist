@@ -1,0 +1,19 @@
+{
+  "name": "discord-archivist-dev",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "description": "Developer tooling for the Discord Archivist Chrome extension. The extension itself lives in ./extension and needs none of this to run.",
+  "scripts": {
+    "vendor": "node scripts/vendor-sdk.mjs",
+    "test": "node --test \"test/unit/*.test.mjs\"",
+    "test:e2e": "node test/e2e/run.mjs",
+    "zip": "node scripts/make-zip.mjs"
+  },
+  "devDependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
+    "esbuild": "^0.28.2",
+    "puppeteer-core": "^25.19.0"
+  },
+  "license": "Unlicense"
+}

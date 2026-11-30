@@ -1,0 +1,152 @@
+:root {
+  --bg: #1e1f22;
+  --surface: #2b2d31;
+  --border: #3f4147;
+  --text: #dbdee1;
+  --strong: #f2f3f5;
+  --muted: #9aa1ab;
+  --accent: #e9b458;
+  --accent-ink: #2a1c06;
+  --link: #8ab8ff;
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f4f4f5;
+    --surface: #ffffff;
+    --border: #d5d7db;
+    --text: #2e3338;
+    --strong: #0b0c0e;
+    --muted: #5d6572;
+    --accent: #9a5f08;
+    --accent-ink: #ffffff;
+    --link: #1a5fd0;
+    color-scheme: light;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.6 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif;
+}
+
+main {
+  max-width: 680px;
+  margin: 0 auto;
+  padding: 56px 24px 80px;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-bottom: 36px;
+}
+
+h1 {
+  margin: 0;
+  font: 600 30px/1.2 'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif;
+  color: var(--strong);
+}
+
+.lede {
+  margin: 6px 0 0;
+  color: var(--muted);
+}
+
+h2 {
+  margin: 0 0 4px;
+  font-size: 18px;
+  color: var(--strong);
+}
+
+a {
+  color: var(--link);
+}
+
+.steps {
+  list-style: none;
+  counter-reset: step;
+  margin: 0;
+  padding: 0;
+}
+
+.steps li {
+  counter-increment: step;
+  position: relative;
+  padding: 0 0 26px 54px;
+}
+
+.steps li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  color: var(--accent);
+  border: 1.5px solid var(--accent);
+}
+
+.steps li:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  left: 17px;
+  top: 40px;
+  bottom: 4px;
+  width: 1.5px;
+  background: var(--border);
+}
+
+.steps p {
+  margin: 0 0 8px;
+}
+
+.note {
+  color: var(--muted);
+  font-size: 14.5px;
+}
+
+.button {
+  display: inline-block;
+  margin-top: 4px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.plain {
+  margin-top: 18px;
+  padding: 20px 22px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.plain ul {
+  margin: 10px 0 0;
+  padding-left: 20px;
+}
+
+.plain li {
+  margin: 8px 0;
+}
+
+.plain strong {
+  color: var(--strong);
+}

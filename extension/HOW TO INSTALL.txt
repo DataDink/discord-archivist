@@ -1,0 +1,71 @@
+DISCORD ARCHIVIST - HOW TO INSTALL
+==================================
+
+Takes about two minutes. Works in Google Chrome on a computer (not on a phone,
+and not in the Discord desktop app - you use Discord in a Chrome tab instead).
+
+
+INSTALL
+
+1. Put this folder somewhere it can stay, such as your Documents folder.
+   Chrome runs the extension from here, so don't delete or move it afterwards.
+
+2. Open Chrome, type  chrome://extensions  in the address bar, press Enter.
+
+3. Turn on "Developer mode" (the switch in the top right corner).
+
+4. Click "Load unpacked" (top left) and choose this folder - the one that
+   contains this file.
+
+5. A welcome page opens and walks you through the rest:
+   open Discord, connect Claude, add a channel, ask questions.
+
+
+CONNECTING CLAUDE
+
+The Archivist can answer in two ways. Pick one; you can switch in Settings.
+
+A. Your Claude subscription (Pro or Max), through Claude Code. No API key.
+   You need, on this computer:
+     - Claude Code, installed and signed in  (https://claude.com/claude-code;
+       run "claude" in a terminal once and sign in with your Claude account)
+     - Node.js                                (https://nodejs.org)
+   Then run the one-time bridge setup, either way:
+     - Mac: open the "bridge" folder inside this folder and double-click
+       "Install on Mac.command". (If macOS refuses, right-click it > Open.)
+     - Windows: double-click "Install on Windows.bat" in the "bridge" folder.
+     - Any system: open a terminal, type  node  and a space, drag the file
+       "install.mjs" from the "bridge" folder into the terminal, press Enter.
+   Go back to Discord; the Archivist notices by itself and connects.
+   Questions count toward your plan's usage limits, like any Claude Code use.
+   If you move this folder later, run the bridge setup again.
+   To undo the setup:  node install.mjs --uninstall
+
+B. An Anthropic API key (https://platform.claude.com/settings/keys).
+   Pay-as-you-go, billed separately from a Claude.ai subscription. In the
+   Archivist, choose "Use an Anthropic API key instead" and paste the key.
+
+
+GOOD TO KNOW
+
+- Chrome sometimes shows a "Disable developer mode extensions" reminder when
+  it starts. That is normal for extensions installed this way. Close it or
+  choose to keep the extension.
+
+- Someone in your group already scanned the channels? Ask them for a backup
+  file (Settings > Back up) and use Settings > Restore from backup. You skip
+  the slow first scan entirely.
+
+
+UPDATING
+
+Replace the contents of this folder with the new version, then go to
+chrome://extensions and click the round reload arrow on the Discord Archivist
+card. Your archive and settings are kept. Reload your Discord tab afterwards.
+
+
+REMOVING
+
+Click "Remove" on the Discord Archivist card at chrome://extensions. This also
+deletes the archive stored on this computer, so make a backup first if you
+might want it again.

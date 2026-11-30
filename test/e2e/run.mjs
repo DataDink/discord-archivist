@@ -1,0 +1,510 @@
+// End-to-end test: loads the real extension into Chrome for Testing and drives
+// it against the local mock of Discord and the Claude API (mock-server.mjs),
+// and against a stand-in for the Claude Code CLI (test/bridge/fake-claude.mjs)
+// reached through Chrome's real native-messaging channel.
+// Nothing here touches the real discord.com, api.anthropic.com or a real sign-in.
+//
+// Run with: npm run test:e2e        (takes about three minutes; the scan is slow on purpose)
+
+import puppeteer from 'puppeteer-core';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { findChrome } from '../../scripts/find-chrome.mjs';
+import { dayHeader, dayKey, timeKey } from '../../extension/src/shared/transcript.js';
+import { API_KEY, CH_FORUM, CH_LOGS, CH_LORE, CH_SECRET, GUILD, USER_TOKEN, startMockServer } from './mock-server.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, '../..');
+const extensionDir = path.join(root, 'extension');
+const outDir = path.join(here, 'output');
+fs.rmSync(outDir, { recursive: true, force: true });
+fs.mkdirSync(outDir, { recursive: true });
+
+const WIDTH = 1280;
+const HEIGHT = 800;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let passed = 0;
+
+function step(name) {
+  console.log(`\n== ${name}`);
+}
+function check(condition, description, detail) {
+  if (!condition) throw new Error(`CHECK FAILED: ${description}${detail !== undefined ? `\n   got: ${typeof detail === 'string' ? detail : JSON.stringify(detail, null, 1)}` : ''}`);
+  passed++;
+  console.log(`   ok  ${description}`);
+}
+async function waitFor(fn, { timeout = 30000, interval = 250, what = 'condition' } = {}) {
+  const start = Date.now();
+  let last;
+  for (;;) {
+    try {
+      last = await fn();
+      if (last) return last;
+    } catch (error) {
+      last = error.message;
+    }
+    if (Date.now() - start > timeout) throw new Error(`Timed out after ${timeout}ms waiting for ${what} (last: ${JSON.stringify(last)})`);
+    await sleep(interval);
+  }
+}
+
+// A throwaway browser profile, so the test can register the Claude Code bridge
+// for this browser only, and a throwaway folder for the bridge's own files.
+const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'da-e2e-profile-'));
+const bridgeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'da-e2e-bridge-'));
+const fakeClaude = path.join(root, 'test/bridge/fake-claude.mjs');
+const fakeLog = path.join(bridgeHome, 'runs.jsonl');
+const fakeRuns = () => (fs.existsSync(fakeLog) ? fs.readFileSync(fakeLog, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
+
+const server = await startMockServer();
+const browser = await puppeteer.launch({
+  executablePath: findChrome(),
+  headless: true,
+  userDataDir: profileDir,
+  env: { ...process.env, FAKE_CLAUDE_LOG: fakeLog },
+  defaultViewport: { width: WIDTH, height: HEIGHT, deviceScaleFactor: 2 },
+  args: [
+    `--disable-extensions-except=${extensionDir}`,
+    `--load-extension=${extensionDir}`,
+    `--host-resolver-rules=MAP discord.com 127.0.0.1:${server.port}, MAP api.anthropic.com 127.0.0.1:${server.port}`,
+    '--ignore-certificate-errors',
+    '--no-first-run',
+    '--no-default-browser-check',
+  ],
+});
+
+const problems = [];
+function watch(page, label) {
+  page.on('pageerror', (error) => problems.push(`[${label}] uncaught: ${error.message}`));
+  page.on('console', (message) => {
+    if (message.type() !== 'error') return;
+    const text = message.text();
+    // Expected: the browser logs failed HTTP responses that the tests provoke on purpose.
+    if (/Failed to load resource/.test(text)) return;
+    problems.push(`[${label}] console.error: ${text}`);
+  });
+}
+
+let page;
+const panelFrame = () => page.frames().find((f) => f.url().startsWith('chrome-extension://') && f.url().includes('/panel/panel.html'));
+const panelText = () => panelFrame().evaluate(() => document.body.innerText);
+const rpc = (name, args) => panelFrame().evaluate((n, a) => chrome.runtime.sendMessage({ da: n, args: a || {} }).then((r) => r.result), name, args);
+const historyRequests = () => server.log.discord.filter((r) => r.path.includes('/messages'));
+const posts = () => server.log.anthropic.filter((r) => r.method === 'POST' && r.path.startsWith('/v1/messages'));
+const argAfter = (run, name) => run.args[run.args.indexOf(name) + 1];
+async function askInPanel(text) {
+  await panelFrame().type('.composer textarea', text);
+  await panelFrame().focus('.composer textarea');
+  await page.keyboard.press('Enter');
+}
+const answerCount = () => panelFrame().evaluate(() => document.querySelectorAll('.turn.assistant .meta').length);
+const lastAnswer = () => panelFrame().evaluate(() => [...document.querySelectorAll('.turn.assistant')].pop().querySelector('.md').innerText);
+const lastMeta = () => panelFrame().evaluate(() => [...document.querySelectorAll('.turn.assistant .meta')].pop().innerText);
+
+async function clickByText(selector, text) {
+  const ok = await panelFrame().evaluate(
+    (sel, t) => {
+      const el = [...document.querySelectorAll(sel)].find((e) => e.textContent.trim().includes(t) && !e.disabled);
+      if (!el) return false;
+      el.click();
+      return true;
+    },
+    selector,
+    text,
+  );
+  if (!ok) throw new Error(`Nothing clickable matching ${selector} with text "${text}".\nPanel says:\n${await panelText()}`);
+}
+async function setValue(selector, value) {
+  await panelFrame().evaluate(
+    (sel, v) => {
+      const el = document.querySelector(sel);
+      if (!el) throw new Error(`No element ${sel}`);
+      el.focus();
+      el.value = v;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    },
+    selector,
+    value,
+  );
+}
+async function shot(name) {
+  await page.screenshot({ path: path.join(outDir, `${name}.png`) });
+}
+async function gotoChannel(channelId) {
+  // The way Discord's own router changes pages: no reload.
+  await page.evaluate((p) => {
+    history.pushState({}, '', p);
+    window.dispatchEvent(new PopStateEvent('popstate', { state: {} }));
+  }, `/channels/${GUILD}/${channelId}`);
+}
+async function openPanel() {
+  await page.waitForSelector('#discord-archivist-root', { timeout: 15000 });
+  await sleep(1200); // the launcher appears on the content script's first tick
+  await page.mouse.click(WIDTH - 15, Math.round(HEIGHT * 0.38) + 23);
+  await waitFor(() => panelFrame(), { what: 'the panel frame' });
+  await waitFor(() => panelFrame().evaluate(() => !!document.querySelector('.header') && !document.querySelector('.view:not([hidden]) .empty p')?.textContent.includes('Opening the archive')), { what: 'the panel to finish loading' });
+  await sleep(400);
+}
+async function waitForChannel(channelId, predicate, what, timeout = 150000) {
+  return waitFor(
+    async () => {
+      const state = await rpc('state');
+      const channel = state.channels.find((c) => c.id === channelId);
+      return channel && predicate(channel, state) ? channel : null;
+    },
+    { timeout, interval: 500, what },
+  );
+}
+
+try {
+  // ------------------------------------------------------------------------
+  step('Install: the welcome page opens');
+  const welcomeTarget = await browser.waitForTarget((t) => t.url().includes('/welcome/welcome.html'), { timeout: 20000 });
+  const welcome = await welcomeTarget.page();
+  watch(welcome, 'welcome');
+  await welcome.waitForSelector('ol.steps li');
+  check((await welcome.$$('ol.steps li')).length === 5, 'welcome page lists the five setup steps');
+  await welcome.screenshot({ path: path.join(outDir, '00-welcome.png'), fullPage: true });
+  await welcome.close();
+
+  // ------------------------------------------------------------------------
+  step('Discord page: launcher appears and opens the panel (under a strict page security policy)');
+  page = await browser.newPage();
+  watch(page, 'discord tab');
+  await page.goto(`https://discord.com/channels/${GUILD}/${CH_LOGS}`, { waitUntil: 'load' });
+  await openPanel();
+  check(true, 'clicking the launcher opened the Archivist panel inside the page');
+  check(/Connect Claude/.test(await panelText()), 'first run asks to connect Claude');
+  await shot('01-connect-claude');
+
+  // ------------------------------------------------------------------------
+  step('Claude subscription: the panel explains the one-time setup and then connects by itself');
+  const firstRun = await panelText();
+  check(/No API key needed/.test(firstRun) && /Set up the bridge/.test(firstRun) && /install\.mjs/.test(firstRun), 'first run explains how to connect a Claude subscription', firstRun);
+  // What the person does once in a terminal (here pointed at a stand-in for Claude Code).
+  execFileSync(process.execPath, [path.join(extensionDir, 'bridge/install.mjs'), '--home', bridgeHome, '--manifest-dir', path.join(profileDir, 'NativeMessagingHosts'), '--claude-command', `${process.execPath},${fakeClaude}`]);
+  await waitFor(async () => /Nothing archived yet/.test(await panelText()), { what: 'the panel to notice the bridge', timeout: 40000 });
+  check(true, 'after the installer runs, the panel connects on its own (no reload, no key)');
+  check(fakeRuns().length === 0, 'checking the connection asks Claude nothing');
+
+  // ------------------------------------------------------------------------
+  step('Library: add the channel on screen to a new campaign');
+  await clickByText('button', 'Go to Library');
+  await waitFor(async () => /On your screen now/.test(await panelText()) && /session-logs/.test(await panelText()), { what: 'the on-screen channel' });
+  check(/Test Server/.test(await panelText()), 'shows the channel and server currently on screen');
+  check(historyRequests().length === 0 && server.log.discord.length === 0, 'no Discord requests are made before the user adds a channel', server.log.discord);
+  await setValue('input[aria-label="New campaign name"]', 'Curse of the Amulet');
+  await clickByText('button', 'Add to archive');
+  await waitForChannel(CH_LOGS, () => true, 'the channel to be added', 20000);
+  check(true, 'channel added and queued');
+
+  let sawScanning = false;
+  let sawSlowDown = false;
+  let midShot = false;
+  const done = await waitFor(
+    async () => {
+      const text = await panelText();
+      if (/Scanning #session-logs/.test(text)) {
+        sawScanning = true;
+        if (!midShot) {
+          midShot = true;
+          await shot('02-scanning');
+        }
+      }
+      if (/Discord asked us to slow down/.test(text)) {
+        if (!sawSlowDown) await shot('03-rate-limited');
+        sawSlowDown = true;
+      }
+      const state = await rpc('state');
+      const channel = state.channels.find((c) => c.id === CH_LOGS);
+      return channel?.initialDone ? channel : null;
+    },
+    { timeout: 180000, interval: 700, what: 'the first scan to finish' },
+  );
+  check(sawScanning, 'panel showed scan progress');
+  check(sawSlowDown, 'panel explained the pause when Discord answered 429');
+  check(done.count === 259, 'all 259 real messages stored (the join notice was skipped)', done.count);
+  check(done.sync === 'idle' && !done.error, 'channel is idle and healthy after the scan');
+  check(done.threads?.length === 1 && done.threads[0].name === 'Loot split', 'thread found in the channel is offered', done.threads);
+
+  const hist = historyRequests();
+  check(hist.every((r) => r.auth === USER_TOKEN), 'every request carried the sign-in seen from the page');
+  check(hist.length === 4 && hist.map((r) => r.status).join() === '200,429,200,200', 'four history requests: page, rate-limit, retried page, last page', hist.map((r) => `${r.status} ${r.path}`));
+  check(/after=0$/.test(hist[0].path), 'the scan starts from the beginning of the channel');
+  check(hist[1].path === hist[2].path, 'after the 429 the same page is asked for again (nothing skipped)');
+  const gaps = hist.slice(1).map((r, i) => r.at - hist[i].at);
+  check(gaps[0] >= 2300, `normal pace: ${gaps[0]}ms between the first two requests (at least ~2.4s)`);
+  check(gaps[1] >= 29000, `after a 429 it waited ${Math.round(gaps[1] / 1000)}s before trying again (at least 30s)`);
+  check(gaps[2] >= 4500, `and then continued at half speed: ${gaps[2]}ms between requests`);
+  const meta = server.log.discord.filter((r) => !r.path.includes('/messages'));
+  check(meta.length === 2, 'only two metadata requests were needed (channel, server)', meta.map((r) => r.path));
+  await shot('04-library-ready');
+
+  // ------------------------------------------------------------------------
+  step('Library: add a second channel to the same campaign; refuse forums and channels without access');
+  await gotoChannel(CH_LORE);
+  await waitFor(async () => /lore/.test((await panelText()).split('Campaigns')[0]), { what: 'the panel to notice the channel change' });
+  await clickByText('button', 'Add to archive');
+  const lore = await waitForChannel(CH_LORE, (c) => c.initialDone, 'the second channel to finish');
+  check(lore.count === 29, 'second channel archived', lore.count);
+  const stateAfterLore = await rpc('state');
+  check(stateAfterLore.campaigns.length === 1 && stateAfterLore.channels.every((c) => c.campaignId === stateAfterLore.campaigns[0].id), 'both channels are grouped in one campaign');
+  check(server.log.discord.filter((r) => /\/guilds\//.test(r.path)).length === 1, 'the server name was not looked up twice');
+
+  await gotoChannel(CH_FORUM);
+  await waitFor(async () => /recaps/.test((await panelText()).split('Campaigns')[0]), { what: 'the forum to be on screen' });
+  await clickByText('button', 'Add to archive');
+  await waitFor(async () => /forum/i.test(await panelFrame().evaluate(() => document.querySelector('.toast.error')?.textContent || '')), { what: 'the forum explanation' });
+  check(true, 'forum channels are refused with an explanation');
+
+  await gotoChannel(CH_SECRET);
+  await waitFor(async () => /gm-only/.test((await panelText()).split('Campaigns')[0]), { what: 'the private channel to be on screen' });
+  await sleep(7500); // let the previous toast clear
+  await clickByText('button', 'Add to archive');
+  await waitFor(async () => /don't have access/.test(await panelFrame().evaluate(() => [...document.querySelectorAll('.toast.error')].map((e) => e.textContent).join(' '))), { what: 'the no-access explanation' });
+  check((await rpc('state')).channels.length === 2, 'a channel Discord refuses is not added');
+  await gotoChannel(CH_LOGS);
+
+  // ------------------------------------------------------------------------
+  step('Ask through the subscription: Claude Code answers from the whole archive');
+  await clickByText('.tab', 'Ask');
+  await waitFor(() => panelFrame().evaluate(() => !document.querySelector('.composer-wrap').hidden), { what: 'the composer' });
+  await shot('05-ask-empty');
+  const subQuestion = 'What does the Baron demand?';
+  await askInPanel(subQuestion);
+  await waitFor(async () => (await answerCount()) === 1, { what: 'the answer from Claude Code' });
+  const subAnswer = await lastAnswer();
+  check(/From the whole archive/.test(subAnswer) && /Baron demanded the amulet/.test(subAnswer), 'the answer streamed back from Claude Code is shown', subAnswer);
+  check(/read the whole archive/.test(await lastMeta()) && /Fake 1/.test(await lastMeta()), 'the answer shows how it was produced', await lastMeta());
+  const run1 = fakeRuns()[0];
+  check(fakeRuns().length === 1 && run1.system.includes('Bob: The Baron greets us coldly and demands the amulet.') && run1.system.includes('===== #lore (Test Server) ====='), 'Claude Code received the campaign transcript');
+  check(run1.prompt.startsWith(subQuestion) && /\(Sent .+\)/.test(run1.prompt), 'and the question as typed', run1.prompt);
+  check(argAfter(run1, '--tools') === '' && run1.args.includes('--no-session-persistence') && !run1.args.includes('--allowedTools') && run1.cwdEntries.length === 0, 'Claude Code ran with no tools, no saved session, in an empty folder');
+  check(posts().length === 0, 'nothing was sent with an API key');
+  const subChip = await panelFrame().evaluate(() => {
+    const el = document.querySelector('.cite');
+    el?.click();
+    return el?.textContent;
+  });
+  const baron = server.data.messages[CH_LOGS][1];
+  check(subChip === `#session-logs ${dayKey(Date.parse(baron.timestamp))} ${timeKey(Date.parse(baron.timestamp))}`, 'its citation is a chip', subChip);
+  await waitFor(() => page.evaluate(() => document.body.dataset.path).then((p) => p === `/channels/${GUILD}/${CH_LOGS}/${baron.id}`), { what: 'Discord to navigate to the cited message' });
+  check(true, 'and clicking it jumps Discord to that message');
+  await shot('05b-ask-subscription');
+  await gotoChannel(CH_LOGS);
+
+  step('Ask through the subscription: large-archive mode uses the local lookup tools');
+  await panelFrame().evaluate(() => chrome.storage.local.set({ readMode: 'search' }));
+  await sleep(500);
+  await askInPanel('Where is the amulet now?');
+  await waitFor(async () => (await answerCount()) === 2, { what: 'the searched answer from Claude Code' });
+  const searched = await lastAnswer();
+  check(/Let me check the archive\./.test(searched) && /After searching \(search_messages, read_messages\)/.test(searched) && /amulet/.test(searched), 'Claude Code reached the archive lookups and answered from a real search result', searched);
+  check(/1 lookup/.test(await lastMeta()), 'the answer shows it used one lookup', await lastMeta());
+  const run2 = fakeRuns()[1];
+  check(argAfter(run2, '--allowedTools') === 'mcp__archive__search_messages,mcp__archive__read_messages' && argAfter(run2, '--tools') === '', 'only the two archive lookups are allowed');
+  check(!run2.system.includes('Bob: The Baron greets') && /Activity calendar/.test(run2.system), 'the transcript itself is not sent in this mode');
+  check(run2.prompt.includes('Earlier in this conversation') && run2.prompt.includes(subQuestion) && run2.prompt.includes('demanded the amulet'), 'the earlier exchange is passed along');
+  await panelFrame().evaluate(() => chrome.storage.local.set({ readMode: 'auto' }));
+
+  // ------------------------------------------------------------------------
+  step('Switching to an API key instead: a bad key is rejected, a good key is saved');
+  await clickByText('.tab', 'Settings');
+  await waitFor(async () => /Connected: Claude Code 9\.9\.9, Max plan/.test(await panelText()), { what: 'the connected subscription in Settings' });
+  check(true, 'Settings shows the connected subscription');
+  await shot('06a-settings-subscription');
+  await panelFrame().evaluate(() => {
+    const select = document.querySelector('select[aria-label="Answer with"]');
+    select.value = 'api';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await waitFor(() => panelFrame().evaluate(() => !!document.querySelector('input[type=password]')), { what: 'the key field' });
+  await setValue('input[type=password]', 'sk-ant-wrong');
+  await clickByText('button', 'Save key');
+  await waitFor(async () => /rejected the API key/.test(await panelText()), { what: 'the bad-key message' });
+  check(true, 'bad key shows a clear error and is not saved');
+  await setValue('input[type=password]', API_KEY);
+  await clickByText('button', 'Save key');
+  await waitFor(async () => /Key saved/.test(await panelText()), { what: 'the saved key' });
+  check(true, 'good key accepted');
+  await clickByText('.tab', 'Ask');
+  await clickByText('.context-line button', 'New chat');
+
+  // ------------------------------------------------------------------------
+  step('Ask with an API key: a small campaign is read in full, in one cached request');
+  await waitFor(async () => /Curse of the Amulet/.test(await panelText()), { what: 'the chat welcome' });
+  const question = 'What does the Baron want from us?';
+  await askInPanel(question);
+  await waitFor(() => panelFrame().evaluate(() => document.querySelectorAll('.turn.assistant .meta').length === 1), { what: 'the first answer' });
+  const firstAnswer = await panelFrame().evaluate(() => document.querySelector('.turn.assistant .md').innerText);
+  check(/Baron/.test(firstAnswer) && /hermit called it cursed/.test(firstAnswer), 'the streamed answer is shown, rendered as Markdown');
+  check(await panelFrame().evaluate(() => !!document.querySelector('.turn.assistant .md h4') && document.querySelectorAll('.turn.assistant .md li').length === 2 && !!document.querySelector('.turn.assistant .md strong')), 'headings, bold and lists render');
+
+  const first = posts()[0];
+  check(posts().length === 1, 'exactly one request to Claude for this question', posts().length);
+  check(first.path.startsWith('/v1/messages') && first.headers.authorization === `Bearer ${API_KEY}` && first.headers['anthropic-version'] === '2026-10-21', 'sent with the saved key via the official SDK (current API version)', { path: first.path, version: first.headers['anthropic-version'] });
+  check(String(first.headers['anthropic-beta']).includes('server-side-fallback-2026-07-01') && first.body.fallbacks === 'default' && first.body.betas === undefined, 'refusal fallback is enabled', { beta: first.headers['anthropic-beta'], fallbacks: first.body.fallbacks });
+  check(first.body.model === 'claude-opus-5-5' && first.body.thinking?.type === 'adaptive' && first.body.output_config?.effort === 'medium' && first.body.stream === true, 'model, adaptive thinking, effort and streaming are set', { model: first.body.model, thinking: first.body.thinking, output_config: first.body.output_config });
+  check(first.body.tools === undefined, 'no tools in whole-archive mode');
+  const systemText = first.body.system.map((b) => b.text).join('\n');
+  check(systemText.includes('===== #session-logs (Test Server) =====') && systemText.includes('===== #lore (Test Server) ====='), 'both channels of the campaign are in the prompt');
+  const logs = server.data.messages[CH_LOGS];
+  const at = (i) => timeKey(Date.parse(logs[i].timestamp));
+  const expectedOpening = `${dayHeader(Date.parse(logs[0].timestamp))}\n${at(0)} Alice: We arrive at Blackwater Keep at dusk.\n${at(1)} Bob: The Baron greets us coldly and demands the amulet.\n${at(2)} Carol (replying to Bob): I hide the amulet in my boot and smile.`;
+  const logsStart = systemText.indexOf('===== #session-logs');
+  check(systemText.includes(expectedOpening), 'transcript format: day header, local times, authors, replies', systemText.slice(logsStart, logsStart + 420));
+  check(systemText.includes(`${at(4)} DiceBot: \n  [embed] Stealth check - 1d20 + 3 = 17`), 'bot embeds are included', systemText.slice(systemText.indexOf('DiceBot') - 10, systemText.indexOf('DiceBot') + 120));
+  check(systemText.includes('Hey @Bob, your turn.') && !systemText.includes('joined'), 'mentions are resolved to names');
+  check(first.body.system[first.body.system.length - 1].cache_control?.type === 'ephemeral' && first.body.cache_control?.type === 'ephemeral', 'the archive part of the prompt is marked for caching');
+  check(first.body.messages.length === 1 && first.body.messages[0].content[0].text === question, 'the question is sent as typed');
+
+  step('Ask: citations jump to the message in Discord');
+  const chip = await panelFrame().evaluate(() => {
+    const el = document.querySelector('.cite');
+    el?.click();
+    return el?.textContent;
+  });
+  const citedTs = Date.parse(logs[1].timestamp);
+  check(chip === `#session-logs ${dayKey(citedTs)} ${timeKey(citedTs)}`, 'the citation became a chip', chip);
+  const cited = server.data.messages[CH_LOGS][1].id;
+  await waitFor(() => page.evaluate(() => document.body.dataset.path).then((p) => p === `/channels/${GUILD}/${CH_LOGS}/${cited}`), { what: 'Discord to navigate to the cited message' });
+  check(true, "clicking it navigated Discord's own router to that exact message");
+  await shot('06-ask-answer');
+
+  // ------------------------------------------------------------------------
+  step('Ask: in search mode Claude uses the local lookup tools');
+  await clickByText('.tab', 'Settings');
+  await waitFor(async () => /How the Archivist reads/i.test(await panelText()), { what: "settings" });
+  await panelFrame().evaluate(() => {
+    const select = [...document.querySelectorAll('select')].find((s) => [...s.options].some((o) => o.value === 'search'));
+    select.value = 'search';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await shot('07-settings');
+  await clickByText('.tab', 'Ask');
+  const followUp = 'And where is the amulet now?';
+  await panelFrame().type('.composer textarea', followUp);
+  await panelFrame().focus('.composer textarea');
+  await page.keyboard.press('Enter');
+  await waitFor(() => panelFrame().evaluate(() => document.querySelectorAll('.turn.assistant .meta').length === 2), { what: 'the second answer' });
+  check(posts().length === 3, 'two more requests: one that asks for a lookup, one that answers', posts().length);
+  const [, lookupRequest, answerRequest] = posts();
+  check(lookupRequest.body.tools?.length === 2 && lookupRequest.body.tools.every((t) => t.eager_input_streaming === true), 'both lookup tools are offered');
+  check(!lookupRequest.body.system.map((b) => b.text).join('\n').includes('Bob: The Baron greets') && /Activity calendar/.test(lookupRequest.body.system[1].text), 'search mode sends a calendar, not the whole transcript');
+  check(lookupRequest.body.messages.length === 3 && lookupRequest.body.messages[0].content[0].text === question && typeof lookupRequest.body.messages[1].content === 'string' && lookupRequest.body.messages[1].content.includes('Baron'), 'the earlier exchange is sent as conversation history');
+  const assistantTurn = answerRequest.body.messages[answerRequest.body.messages.length - 2];
+  const toolTurn = answerRequest.body.messages[answerRequest.body.messages.length - 1];
+  check(assistantTurn.role === 'assistant' && assistantTurn.content.some((b) => b.type === 'thinking' && b.signature === 'sig-abc123') && assistantTurn.content.some((b) => b.type === 'tool_use' && b.input.query === 'amulet'), "Claude's thinking and tool call are passed back unchanged within the turn");
+  const toolResult = toolTurn.content.find((b) => b.type === 'tool_result');
+  check(toolTurn.role === 'user' && toolResult?.tool_use_id === 'toolu_mock_1' && !toolResult.is_error, 'the lookup result is returned for the right call');
+  check(/messages matched/.test(toolResult.content) && toolResult.content.includes(`> ${at(2)} Carol (replying to Bob): I hide the amulet in my boot and smile.`), 'the local search found the right messages', toolResult.content.slice(0, 400));
+  const secondMeta = await panelFrame().evaluate(() => [...document.querySelectorAll('.turn.assistant .meta')].pop().innerText);
+  check(/1 lookup/.test(secondMeta) && /tokens in/.test(secondMeta), 'the answer shows how it was produced', secondMeta);
+  await shot('08-ask-search-mode');
+
+  // ------------------------------------------------------------------------
+  step('Incremental sync: only what is new is fetched');
+  const before = historyRequests().length;
+  const cursorBefore = (await rpc('state')).channels.find((c) => c.id === CH_LOGS).cursor;
+  server.postNewMessages(CH_LOGS, ['Session 8 begins.', 'We return the amulet.', 'The Baron smiles.', 'Roll initiative.', 'End of session.']);
+  await clickByText('.context-line button', 'Check for new');
+  const updated = await waitForChannel(CH_LOGS, (c, s) => c.count === 264 && s.channels.every((x) => x.sync === 'idle'), 'the new messages to arrive', 60000);
+  check(updated.count === 264, 'the five new messages were added');
+  const fresh = historyRequests().slice(before);
+  check(fresh.length === 2, 'one request per channel, no rescan', fresh.map((r) => r.path));
+  check(fresh.some((r) => r.path === `/api/v9/channels/${CH_LOGS}/messages?limit=100&after=${cursorBefore}`), 'the request asked only for messages after the last one stored', fresh.map((r) => r.path));
+
+  // ------------------------------------------------------------------------
+  step('Persistence: reloading Discord keeps the archive and the conversation, with no rescan');
+  const beforeReload = server.log.discord.length;
+  await page.reload({ waitUntil: 'load' });
+  await openPanel();
+  await waitFor(() => panelFrame().evaluate(() => document.querySelectorAll('.turn.assistant').length === 2), { what: 'the saved conversation' });
+  check(true, 'the conversation was restored');
+  await sleep(5000);
+  check(server.log.discord.length === beforeReload, 'reloading caused no Discord requests at all', server.log.discord.slice(beforeReload).map((r) => r.path));
+
+  // ------------------------------------------------------------------------
+  step('Ask: if the API key cannot send the whole archive at once, it searches instead');
+  await panelFrame().evaluate(() => chrome.storage.local.set({ readMode: 'auto' }));
+  await sleep(500);
+  const postsBefore = posts().length;
+  server.log.rejectNextMessages = true;
+  await panelFrame().type('.composer textarea', 'Who is the hermit?');
+  await panelFrame().focus('.composer textarea');
+  await page.keyboard.press('Enter');
+  await waitFor(() => panelFrame().evaluate(() => document.querySelectorAll('.turn.assistant .meta').length === 3), { what: 'the answer after falling back' });
+  const fallbackPosts = posts().slice(postsBefore);
+  check(fallbackPosts.length === 3 && fallbackPosts[0].body.tools === undefined && fallbackPosts[1].body.tools?.length === 2, 'the refused whole-archive request was followed by a search-mode request', fallbackPosts.map((r) => !!r.body.tools));
+  check(/could not send the whole archive/.test(await panelText()), 'the panel says why it searched instead');
+  await shot('08b-fallback-note');
+
+  // ------------------------------------------------------------------------
+  step('Backup, wipe, restore');
+  await clickByText('.tab', 'Settings');
+  await clickByText('button', 'Back up');
+  await waitFor(async () => /Ready: 1 campaign, 2 channels, 293 messages/.test(await panelText()), { what: 'the backup to be ready' });
+  const backupText = await panelFrame().evaluate(() => fetch(document.querySelector('.dialog a[download]').href).then((r) => r.text()));
+  const backup = JSON.parse(backupText);
+  check(backup.format === 'discord-archivist-backup' && backup.messages.length === 293 && !backupText.includes(API_KEY) && !backupText.includes(USER_TOKEN), 'the backup holds the archive and no credentials');
+  const backupPath = path.join(outDir, 'backup.json');
+  fs.writeFileSync(backupPath, backupText);
+  await clickByText('.dialog button', 'Close');
+
+  await clickByText('button', 'Delete all archived data');
+  await clickByText('.dialog button', 'Delete everything');
+  await waitFor(async () => (await rpc('state')).channels.length === 0, { what: 'the wipe' });
+  check((await rpc('messages.page', { channelId: CH_LOGS, limit: 10 })).messages.length === 0, 'delete removes the stored messages');
+
+  const beforeImport = server.log.discord.length;
+  const fileInput = await panelFrame().$('input[type=file]');
+  await fileInput.uploadFile(backupPath);
+  await waitFor(async () => /Imported 293 messages/.test(await panelText()), { what: 'the restore', timeout: 60000 });
+  const restored = await rpc('state');
+  check(restored.campaigns.length === 1 && restored.channels.length === 2, 'campaign and channels restored');
+  check(restored.channels.find((c) => c.id === CH_LOGS).count === 264 && restored.channels.every((c) => c.initialDone && c.sync === 'idle'), 'restored channels are ready immediately', restored.channels.map((c) => [c.name, c.count, c.sync]));
+  await sleep(4000);
+  check(server.log.discord.length === beforeImport, 'restoring a backup makes no Discord requests');
+
+  // ------------------------------------------------------------------------
+  step('Appearance: light theme follows Discord');
+  await clickByText('.tab', 'Library');
+  await page.evaluate(() => {
+    document.documentElement.className = 'theme-light';
+  });
+  await waitFor(() => panelFrame().evaluate(() => document.documentElement.dataset.theme === 'light'), { what: 'the light theme' });
+  check(true, 'panel switched to the light theme');
+  await sleep(400);
+  await shot('09-library-light');
+  await page.evaluate(() => {
+    document.documentElement.className = 'theme-dark';
+  });
+
+  step('Closing the panel');
+  await panelFrame().evaluate(() => document.querySelector('.icon-btn[aria-label="Close the Archivist"]').click());
+  await sleep(600);
+  await shot('10-closed-launcher');
+
+  check(problems.length === 0, 'no script errors in the page, the panel or the welcome page', problems);
+  console.log(`\nAll ${passed} checks passed.`);
+} catch (error) {
+  console.error(`\n${error.message}`);
+  if (problems.length) console.error(`Script errors seen:\n  ${problems.join('\n  ')}`);
+  try {
+    if (page) await page.screenshot({ path: path.join(outDir, 'failure.png') });
+    if (page && panelFrame()) console.error(`\nPanel text at failure:\n${await panelText()}`);
+    console.error('\nRecent Claude API requests seen by the mock:', JSON.stringify(server.log.anthropic.slice(-4).map((r) => ({ method: r.method, path: r.path, key: r.headers['x-api-key'], auth: r.headers.authorization })), null, 1));
+    console.error('Recent Discord requests seen by the mock:', JSON.stringify(server.log.discord.slice(-6).map((r) => `${r.status} ${r.path}`), null, 1));
+  } catch {
+    // best effort
+  }
+  process.exitCode = 1;
+} finally {
+  await browser.close();
+  await server.close();
+  fs.rmSync(profileDir, { recursive: true, force: true });
+  fs.rmSync(bridgeHome, { recursive: true, force: true });
+}

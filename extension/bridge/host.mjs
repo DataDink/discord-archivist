@@ -1,0 +1,382 @@
+#!/usr/bin/env node
+// The Claude Code bridge.
+//
+// Chrome starts this small program when the Archivist panel wants an answer
+// through your Claude subscription. It runs the Claude Code that is already
+// installed and signed in on this computer ("claude -p"), passes the question
+// in, streams the answer back to the panel, and exits. One question per run.
+//
+// What it does NOT do:
+//   - It never reads, copies or sends your Claude sign-in. Claude Code handles
+//     its own login exactly as it does in a terminal.
+//   - It gives Claude no access to your files, shell or the web: every built-in
+//     tool is switched off. For large campaigns it offers only the two archive
+//     lookup tools (see archive-mcp.mjs).
+//   - It keeps nothing: the question and archive text live in a private
+//     temporary folder that is deleted when the run ends, and Claude Code is
+//     told not to save the session.
+//
+// Messages use Chrome's native-messaging framing: a 4-byte length, then JSON.
+
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const BRIDGE_VERSION = 1;
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const HOME = process.env.DISCORD_ARCHIVIST_HOME || path.join(os.homedir(), '.discord-archivist');
+const MAX_TURNS = 16;
+const IS_WINDOWS = process.platform === 'win32';
+
+// ---- Talking to the panel -------------------------------------------------------
+
+function frame(message) {
+  const body = Buffer.from(JSON.stringify(message), 'utf8');
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(body.length, 0);
+  return Buffer.concat([header, body]);
+}
+
+function send(message) {
+  process.stdout.write(frame(message));
+}
+
+/** Send the last message of a run, then exit once it has been written. */
+function finish(message) {
+  cleanup();
+  process.stdout.write(frame(message), () => process.exit(0));
+}
+
+// ---- Finding and running Claude Code ---------------------------------------------
+
+function loadConfig() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(HOME, 'bridge.json'), 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function isFile(candidate) {
+  try {
+    return fs.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** @returns {string[]|null} the command (and any leading arguments) that runs Claude Code */
+function findClaude() {
+  const config = loadConfig();
+  // An explicit command in the config is used as-is and nothing else is tried.
+  if (Array.isArray(config.claudeCommand) && config.claudeCommand.length) {
+    return isFile(config.claudeCommand[0]) ? config.claudeCommand : null;
+  }
+  const home = os.homedir();
+  const names = IS_WINDOWS ? ['claude.exe', 'claude.cmd'] : ['claude'];
+  const candidates = [config.claude];
+  const dirs = IS_WINDOWS
+    ? [path.join(home, '.local', 'bin'), path.join(process.env.APPDATA || '', 'npm')]
+    : [path.join(home, '.local', 'bin'), '/usr/local/bin', '/opt/homebrew/bin', path.join(home, '.claude', 'local'), path.join(home, '.npm-global', 'bin'), path.join(home, '.volta', 'bin'), path.join(home, '.bun', 'bin')];
+  for (const dir of [...dirs, ...(process.env.PATH || '').split(path.delimiter)]) {
+    if (dir) for (const name of names) candidates.push(path.join(dir, name));
+  }
+  const found = candidates.find((c) => c && isFile(c));
+  return found ? [found] : null;
+}
+
+// Variables that only make sense inside another running Claude Code session.
+// If Chrome was started from such a session they would be inherited and change
+// how the Claude Code we start behaves, so they are dropped.
+const SESSION_VARIABLES = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_AGENT_SDK_VERSION|CLAUDE_CODE_(ENTRYPOINT|SESSION_ID|CHILD_SESSION|SESSION_ATTENDED|MESSAGING_SOCKET|MESSAGING_TOKEN|EXECPATH|CHILD_NOTES_DIR|ENABLE_TASKS|EMIT_STARTUP_TIMING|STARTUP_FAILURE_RESULTS|ENABLE_SDK_FILE_CHECKPOINTING|QUESTION_PREVIEW_FORMAT))$/;
+
+function childEnv() {
+  const env = { ...process.env };
+  // Chrome starts this program with a bare PATH (no shell profile). A Claude
+  // Code installed through npm is a script that needs to find "node", so make
+  // sure the folder of the Node.js running this file, and the usual install
+  // locations, can be found.
+  const usual = [path.dirname(process.execPath), path.join(os.homedir(), '.local', 'bin'), ...(IS_WINDOWS ? [] : ['/usr/local/bin', '/opt/homebrew/bin'])];
+  env.PATH = [...new Set([...usual, ...(env.PATH || '').split(path.delimiter)])].filter(Boolean).join(path.delimiter);
+  // Claude Code should use its own sign-in, not an API key that happens to be around.
+  delete env.ANTHROPIC_API_KEY;
+  delete env.ANTHROPIC_AUTH_TOKEN;
+  // Make Claude Code wait for the archive lookup tools before it starts answering.
+  delete env.MCP_CONNECTION_NONBLOCKING;
+  for (const name of Object.keys(env)) if (SESSION_VARIABLES.test(name)) delete env[name];
+  return env;
+}
+
+function spawnOptions(command) {
+  // On Windows a .cmd shim (npm installs) can only be started through the shell.
+  const needsShell = IS_WINDOWS && /\.(cmd|bat)$/i.test(command);
+  return { env: childEnv(), shell: needsShell, windowsHide: true };
+}
+
+function quoteForShell(args, command) {
+  if (!(IS_WINDOWS && /\.(cmd|bat)$/i.test(command))) return args;
+  return args.map((a) => `"${String(a).replace(/"/g, '""')}"`);
+}
+
+function run(command, args, timeoutMs) {
+  const [file, ...lead] = command;
+  return new Promise((resolve) => {
+    execFile(file, quoteForShell([...lead, ...args], file), { ...spawnOptions(file), timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+      resolve({ ok: !error, stdout: String(stdout || ''), stderr: String(stderr || '') });
+    });
+  });
+}
+
+async function claudeVersion(command) {
+  const { stdout } = await run(command, ['--version'], 15000);
+  return stdout.trim().split('\n')[0].replace(/\s*\(Claude Code\)\s*$/, '') || null;
+}
+
+/** Ask Claude Code whether it is signed in. Prints JSON even when it is not. */
+async function authStatus(command) {
+  const { stdout } = await run(command, ['auth', 'status'], 15000);
+  try {
+    const info = JSON.parse(stdout);
+    // Only what the panel needs. No email, no organization details.
+    return { loggedIn: !!info.loggedIn, method: info.authMethod || null, plan: info.subscriptionType || null };
+  } catch {
+    return null; // an older Claude Code without this command, or unexpected output
+  }
+}
+
+// ---- One run ---------------------------------------------------------------------
+
+let workDir = null;
+let child = null;
+let cancelled = false;
+
+function cleanup() {
+  if (child && child.exitCode === null) {
+    try {
+      child.kill();
+    } catch {
+      // already gone
+    }
+  }
+  if (workDir) {
+    try {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    } catch {
+      // best effort
+    }
+    workDir = null;
+  }
+}
+
+async function reportStatus() {
+  const command = findClaude();
+  if (!command) {
+    finish({ type: 'status', bridge: BRIDGE_VERSION, node: process.version, claude: { found: false }, auth: null });
+    return;
+  }
+  const [version, auth] = await Promise.all([claudeVersion(command), authStatus(command)]);
+  finish({ type: 'status', bridge: BRIDGE_VERSION, node: process.version, claude: { found: true, version }, auth });
+}
+
+function usageOf(result) {
+  const u = result?.usage || {};
+  return { input: u.input_tokens || 0, cacheRead: u.cache_read_input_tokens || 0, cacheWrite: u.cache_creation_input_tokens || 0, output: u.output_tokens || 0 };
+}
+
+async function ask(request, entries) {
+  const command = findClaude();
+  if (!command) {
+    finish({ type: 'error', code: 'claude-not-found', message: 'Claude Code was not found on this computer.' });
+    return;
+  }
+
+  // A private scratch folder for this one question (mkdtemp makes it owner-only).
+  workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-archivist-'));
+  const emptyDir = path.join(workDir, 'empty');
+  fs.mkdirSync(emptyDir);
+  const systemFile = path.join(workDir, 'system.txt');
+  const mcpFile = path.join(workDir, 'mcp.json');
+  fs.writeFileSync(systemFile, String(request.system || ''), { mode: 0o600 });
+
+  const searching = request.mode === 'search';
+  const mcp = { mcpServers: {} };
+  if (searching) {
+    const archiveFile = path.join(workDir, 'archive.json');
+    fs.writeFileSync(archiveFile, JSON.stringify({ campaign: request.campaign || null, entries }), { mode: 0o600 });
+    mcp.mcpServers.archive = { type: 'stdio', command: process.execPath, args: [path.join(HERE, 'archive-mcp.mjs'), archiveFile] };
+  }
+  fs.writeFileSync(mcpFile, JSON.stringify(mcp), { mode: 0o600 });
+
+  const args = [
+    '-p',
+    '--output-format', 'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+    '--no-session-persistence', // don't keep the question or archive text in Claude Code's history
+    '--setting-sources', '', // ignore personal/project Claude Code settings, hooks and instructions
+    '--disable-slash-commands',
+    '--tools', '', // no file, shell or web access
+    '--max-turns', String(MAX_TURNS),
+    '--system-prompt-file', systemFile,
+    '--strict-mcp-config',
+    '--mcp-config', mcpFile,
+  ];
+  if (searching) args.push('--allowedTools', 'mcp__archive__search_messages,mcp__archive__read_messages');
+  if (request.model) args.push('--model', String(request.model));
+
+  const [file, ...lead] = command;
+  child = spawn(file, quoteForShell([...lead, ...args], file), { ...spawnOptions(file), cwd: emptyDir, stdio: ['pipe', 'pipe', 'pipe'] });
+
+  let result = null;
+  let model = null;
+  let lookups = 0;
+  let sentText = false;
+  let newMessage = false;
+  let stderrTail = '';
+  let spawnError = null;
+
+  const onEvent = (event) => {
+    if (event.type === 'system' && event.subtype === 'init') {
+      model = event.model || null;
+      send({ type: 'started', model });
+    } else if (event.type === 'stream_event' && !event.parent_tool_use_id) {
+      const e = event.event || {};
+      if (e.type === 'message_start') {
+        newMessage = true;
+      } else if (e.type === 'content_block_start' && e.content_block?.type === 'thinking') {
+        send({ type: 'thinking' });
+      } else if (e.type === 'content_block_delta' && e.delta?.type === 'text_delta' && e.delta.text) {
+        // Text written before and after a lookup belongs to separate paragraphs.
+        const lead = sentText && newMessage ? '\n\n' : '';
+        newMessage = false;
+        sentText = true;
+        send({ type: 'text', text: lead + e.delta.text });
+      }
+    } else if (event.type === 'assistant' && !event.parent_tool_use_id) {
+      for (const block of event.message?.content || []) {
+        if (block.type === 'tool_use') {
+          lookups++;
+          send({ type: 'tool', name: String(block.name || '').replace(/^mcp__archive__/, ''), input: block.input || {} });
+        }
+      }
+    } else if (event.type === 'result') {
+      result = event;
+    }
+  };
+
+  let buffered = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    buffered += chunk;
+    let newline;
+    while ((newline = buffered.indexOf('\n')) >= 0) {
+      const line = buffered.slice(0, newline);
+      buffered = buffered.slice(newline + 1);
+      if (!line.trim()) continue;
+      try {
+        onEvent(JSON.parse(line));
+      } catch {
+        // Not JSON (a stray log line): ignore.
+      }
+    }
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    stderrTail = (stderrTail + chunk).slice(-2000);
+  });
+  child.on('error', (error) => {
+    spawnError = error;
+  });
+  child.stdin.on('error', () => {});
+  child.stdin.end(String(request.prompt || ''));
+
+  const exitCode = await new Promise((resolve) => child.on('close', (code) => resolve(code)));
+  if (cancelled) {
+    finish({ type: 'error', code: 'cancelled', message: 'Stopped.' });
+    return;
+  }
+
+  const hitTurnLimit = result?.subtype === 'error_max_turns';
+  if (result && (!result.is_error || hitTurnLimit)) {
+    const windows = Object.values(result.modelUsage || {}).map((m) => m.contextWindow).filter(Boolean);
+    finish({
+      type: 'result',
+      text: typeof result.result === 'string' ? result.result : '',
+      model: model || Object.keys(result.modelUsage || {})[0] || null,
+      usage: usageOf(result),
+      lookups,
+      truncated: hitTurnLimit || result.stop_reason === 'max_tokens',
+      contextWindow: windows.length ? Math.max(...windows) : null,
+    });
+    return;
+  }
+
+  // Something went wrong. Work out whether it is the sign-in before reporting.
+  const auth = await authStatus(command);
+  if (auth && !auth.loggedIn) {
+    finish({ type: 'error', code: 'not-logged-in', message: 'Claude Code is not signed in.' });
+    return;
+  }
+  const detail = (typeof result?.result === 'string' && result.result.trim()) || stderrTail.trim() || (spawnError ? spawnError.message : `Claude Code stopped unexpectedly (exit code ${exitCode}).`);
+  finish({ type: 'error', code: 'failed', message: detail.slice(0, 1500) });
+}
+
+// ---- Incoming messages -----------------------------------------------------------
+
+const entries = []; // archive data for search mode arrives in pieces before the question
+let started = false;
+
+function onMessage(message) {
+  if (!message || typeof message !== 'object') return;
+  if (message.type === 'cancel') {
+    cancelled = true;
+    cleanup();
+    return;
+  }
+  if (started) return;
+  if (message.type === 'archive') {
+    if (message.entry) entries.push({ channel: message.entry.channel, label: message.entry.label, messages: [] });
+    const target = entries[entries.length - 1];
+    if (target && Array.isArray(message.messages)) for (const m of message.messages) target.messages.push(m);
+  } else if (message.type === 'status') {
+    started = true;
+    reportStatus().catch((error) => finish({ type: 'error', code: 'failed', message: String(error?.message || error) }));
+  } else if (message.type === 'ask') {
+    started = true;
+    ask(message, entries).catch((error) => finish({ type: 'error', code: 'failed', message: String(error?.message || error) }));
+  }
+}
+
+let pending = Buffer.alloc(0);
+process.stdin.on('data', (chunk) => {
+  pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+  for (;;) {
+    if (pending.length < 4) return;
+    const length = pending.readUInt32LE(0);
+    if (pending.length < 4 + length) return;
+    const body = pending.subarray(4, 4 + length);
+    pending = pending.subarray(4 + length);
+    try {
+      onMessage(JSON.parse(body.toString('utf8')));
+    } catch {
+      // A malformed message is ignored.
+    }
+  }
+});
+
+// The panel went away (closed, or the user pressed Stop): stop Claude Code too.
+process.stdin.on('end', () => {
+  cancelled = true;
+  cleanup();
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  cleanup();
+  process.exit(0);
+});
+process.on('SIGINT', () => {
+  cleanup();
+  process.exit(0);
+});
