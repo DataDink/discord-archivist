@@ -602,6 +602,12 @@ details.notes textarea {
 
 /* ---- Catalog ------------------------------------------------------------ */
 
+/* The tab keeps its own place when entries open, close or are redrawn. Left
+   on, the browser's automatic adjustment moves the list by the height of
+   whatever opened whenever the entry clicked is the top one on screen. */
+.catalog-scroll {
+  overflow-anchor: none;
+}
 .catalog-list {
   margin-top: 4px;
 }

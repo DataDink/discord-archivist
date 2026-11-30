@@ -332,6 +332,43 @@ try {
   await waitFor(async () => /rules Blackwater Keep/.test(await panelText()) && /Go to first/.test(await panelText()), { what: 'the expanded entry' });
   await shot('05d-catalog-built');
 
+  // Expanding or collapsing an entry must leave the list where it was scrolled
+  // to. This uses real mouse clicks on purpose: the list jumped when the row
+  // that was clicked held the focus, which a scripted click() does not give it.
+  // The row is put at the very top of what is visible, where the browser's own
+  // scroll adjustment would otherwise move the list as the entry opens.
+  const catalogScroll = () => panelFrame().evaluate(() => Math.round(document.querySelector('.view:not([hidden]) .scroll').scrollTop));
+  const firstRowExpanded = () => panelFrame().evaluate(() => document.querySelector('.view:not([hidden]) .entity-row').getAttribute('aria-expanded'));
+  await panelFrame().evaluate(() => {
+    const scroller = document.querySelector('.view:not([hidden]) .scroll');
+    // Make the tab short enough that this small list has to scroll.
+    scroller.style.flex = 'none';
+    scroller.style.height = '160px';
+    scroller.scrollTop += scroller.querySelector('.entity-row').getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+  });
+  const scrolledTo = await catalogScroll();
+  // Click where the row is, without the automatic scroll-into-view that element.click() does first.
+  const clickFirstRow = async () => {
+    const point = await (await panelFrame().$('.view:not([hidden]) .entity-row')).clickablePoint();
+    await page.mouse.click(point.x, point.y);
+  };
+  await clickFirstRow();
+  await waitFor(async () => (await firstRowExpanded()) === 'true', { what: 'the first entry to expand' });
+  await sleep(300);
+  const afterExpand = await catalogScroll();
+  const focusKept = await panelFrame().evaluate(() => document.activeElement === document.querySelector('.view:not([hidden]) .entity-row'));
+  await clickFirstRow();
+  await waitFor(async () => (await firstRowExpanded()) === 'false', { what: 'the first entry to collapse' });
+  await sleep(300);
+  const afterCollapse = await catalogScroll();
+  await panelFrame().evaluate(() => {
+    const scroller = document.querySelector('.view:not([hidden]) .scroll');
+    scroller.style.flex = '';
+    scroller.style.height = '';
+  });
+  check(scrolledTo > 0 && afterExpand === scrolledTo && afterCollapse === scrolledTo, 'expanding and collapsing an entry leaves the list where it was scrolled to', { scrolledTo, afterExpand, afterCollapse });
+  check(focusKept, 'and the keyboard focus stays on that entry');
+
   await clickByText('.entity.open button', 'Edit');
   await setValue('.entity-form textarea[aria-label="Summary"]', 'Baron Aldric Vey, lord of Blackwater Keep. Corrected by the GM.');
   await clickByText('.entity-form button', 'Save');

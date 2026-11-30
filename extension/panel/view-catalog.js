@@ -22,7 +22,7 @@ function chevron() {
 }
 
 export function createCatalogView({ askAbout }) {
-  const scroll = h('div', { class: 'scroll' });
+  const scroll = h('div', { class: 'scroll catalog-scroll' });
   const el = h('section', { class: 'view', hidden: true }, scroll);
 
   const ui = {
@@ -102,6 +102,25 @@ export function createCatalogView({ askAbout }) {
 
   // ---- Editing --------------------------------------------------------------------
 
+  // Redrawing removes whatever had the keyboard focus. Left alone, the focus
+  // falls back to the page, where Space and the arrow keys scroll the list
+  // instead of doing what the person meant. So it is always handed on.
+
+  /** Put the focus on an entry's row, without moving the list. */
+  function focusEntry(id) {
+    for (const item of listEl?.querySelectorAll('li.entity') || []) {
+      if (item.dataset.id === id) {
+        item.querySelector('.entity-row')?.focus({ preventScroll: true });
+        return;
+      }
+    }
+  }
+
+  /** Put the focus in the first field of the form that is open. */
+  function focusForm({ reveal = false } = {}) {
+    scroll.querySelector('.entity-form input')?.focus({ preventScroll: !reveal });
+  }
+
   function linksToText(links) {
     return links.map((l) => `${l.relation}: ${l.to}`).join('\n');
   }
@@ -127,6 +146,7 @@ export function createCatalogView({ askAbout }) {
     const close = () => {
       ui.editing = null;
       rebuild();
+      if (entity) focusEntry(entity.id);
     };
     const submit = async () => {
       const cleanName = name.value.trim();
@@ -164,6 +184,7 @@ export function createCatalogView({ askAbout }) {
       ui.editing = null;
       await save(campaign, entities);
       rebuild();
+      if (entity) focusEntry(entity.id);
     };
 
     return h(
@@ -212,7 +233,12 @@ export function createCatalogView({ askAbout }) {
         onclick: () => {
           if (open) ui.open.delete(entity.id);
           else ui.open.add(entity.id);
-          renderList();
+          // Swap this one entry where it stands and keep the focus on it.
+          // Drawing the whole list again while one of its rows has the focus
+          // makes the browser move the scroll position.
+          const next = entityItem(campaign, record, entity, mentions);
+          item.replaceWith(next);
+          next.querySelector('.entity-row')?.focus({ preventScroll: true });
         },
       },
       chevron(),
@@ -225,7 +251,7 @@ export function createCatalogView({ askAbout }) {
       ),
       stats?.count ? h('div', { class: 'entity-count', title: 'Messages that mention this entry' }, formatCount(stats.count)) : null,
     );
-    const item = h('li', { class: `entity${open ? ' open' : ''}` }, row);
+    const item = h('li', { class: `entity${open ? ' open' : ''}`, dataset: { id: entity.id } }, row);
     if (!open) return item;
 
     const detail = h('div', { class: 'entity-detail' });
@@ -261,6 +287,7 @@ export function createCatalogView({ askAbout }) {
             onclick: () => {
               ui.editing = entity.id;
               rebuild();
+              focusForm();
             },
           },
           icon('edit', 13),
@@ -291,6 +318,9 @@ export function createCatalogView({ askAbout }) {
     if (!listEl) return;
     const campaign = activeCampaign();
     const record = campaign && cachedCatalog(campaign.id);
+    // Redrawing the list can make the browser move the scroll position;
+    // put it back once the list is drawn again.
+    const top = scroll.scrollTop;
     clear(listEl);
     if (!record) return;
     const mentions = ui.archive && ui.archiveFor === archiveKey(campaign) ? mentionsFor(ui.archive, record) : null;
@@ -306,6 +336,7 @@ export function createCatalogView({ askAbout }) {
       add(listEl, h('div', { class: 'section-title' }, `${kind.label} (${group.length})`), h('ul', { class: 'entities' }, group.map((e) => entityItem(campaign, record, e, mentions))));
     }
     if (!shown && needle) add(listEl, h('p', { class: 'muted' }, `Nothing in the catalog matches “${ui.filter.trim()}”.`));
+    scroll.scrollTop = top;
   }
 
   // ---- Page -----------------------------------------------------------------------
@@ -339,6 +370,8 @@ export function createCatalogView({ askAbout }) {
   function rebuild() {
     deferred = false;
     const top = scroll.scrollTop;
+    // If an entry has the keyboard focus, it gets it back once the tab is redrawn.
+    const focusedId = scroll.contains(document.activeElement) ? document.activeElement.closest('li.entity')?.dataset.id : null;
     clear(scroll);
     listEl = null;
     const campaign = activeCampaign();
@@ -414,6 +447,7 @@ export function createCatalogView({ askAbout }) {
                 onclick: () => {
                   ui.editing = 'new';
                   rebuild();
+                  focusForm({ reveal: true });
                 },
               },
               icon('plus', 14),
@@ -462,6 +496,7 @@ export function createCatalogView({ askAbout }) {
       renderList();
     }
     scroll.scrollTop = top;
+    if (focusedId) focusEntry(focusedId);
   }
 
   function signature() {
