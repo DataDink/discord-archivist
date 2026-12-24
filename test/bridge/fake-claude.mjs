@@ -4,15 +4,24 @@
 // without contacting anyone. In search mode it behaves like a real MCP client:
 // it starts the configured archive server and calls a tool on it.
 //
-// FAKE_CLAUDE_MODE: ok (default) | logged-out | limit | slow
-// FAKE_CLAUDE_LOG:  a file to append a record of each "-p" run to
+// FAKE_CLAUDE_MODE:  ok (default) | logged-out | expired | revoked | limit | slow | login-fails
+// FAKE_CLAUDE_STATE: a file that, while it exists, overrides the mode with its
+//                    contents. A successful "auth login" deletes it, the way a
+//                    real sign-in ends a "logged-out" or "expired" spell.
+// FAKE_CLAUDE_LOG:   a file to append a record of each "-p" run to
+// FAKE_CLAUDE_LOGIN_LOG: a file to append a record of each "auth login" to
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import readline from 'node:readline';
 
 const args = process.argv.slice(2);
-const mode = process.env.FAKE_CLAUDE_MODE || 'ok';
+const stateFile = process.env.FAKE_CLAUDE_STATE || null;
+const stored = stateFile && fs.existsSync(stateFile) ? fs.readFileSync(stateFile, 'utf8').trim() : '';
+const mode = stored || process.env.FAKE_CLAUDE_MODE || 'ok';
+// What the real thing says when the stored sign-in is too old to use.
+const EXPIRED = 'Failed to authenticate. API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired. Please obtain a new token or refresh your existing token."}}';
 const flag = (name) => {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : null;
@@ -27,6 +36,40 @@ if (args[0] === 'auth' && args[1] === 'status') {
   const loggedIn = mode !== 'logged-out';
   console.log(JSON.stringify({ loggedIn, authMethod: loggedIn ? 'claude.ai' : 'none', apiProvider: 'firstParty', email: 'someone@example.com', orgName: 'Private Org', subscriptionType: loggedIn ? 'max' : null }));
   process.exit(loggedIn ? 0 : 1);
+}
+if (args[0] === 'auth' && args[1] === 'login') {
+  // Like the real sign-in: listen on this computer for the browser coming back,
+  // print the page to visit, and hand the page to the program named in BROWSER.
+  // Nothing changes until the browser comes back with the right state.
+  if (process.env.FAKE_CLAUDE_LOGIN_LOG) {
+    fs.appendFileSync(process.env.FAKE_CLAUDE_LOGIN_LOG, `${JSON.stringify({ args, browser: process.env.BROWSER || null, hasApiKey: 'ANTHROPIC_API_KEY' in process.env, cwd: process.cwd() })}\n`);
+  }
+  if (mode === 'login-fails') {
+    process.stderr.write('Login failed: Token exchange failed (500): Internal Server Error\n');
+    process.exit(1);
+  }
+  const state = 'fake-state-4f2a';
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname !== '/callback' || url.searchParams.get('state') !== state || !url.searchParams.get('code')) {
+      res.writeHead(400, { 'content-type': 'text/plain' });
+      res.end('Not the expected sign-in response.');
+      return;
+    }
+    if (stateFile) fs.rmSync(stateFile, { force: true });
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', connection: 'close' });
+    res.end('<!doctype html><title>Signed in (test)</title><p>Signed in. You can close this tab.</p>', () => {
+      process.stdout.write('Login successful.\n');
+      server.close();
+      process.exit(0);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const page = (redirect) => `https://claude.ai/oauth/authorize?code=true&client_id=fake-client&response_type=code&redirect_uri=${encodeURIComponent(redirect)}&state=${state}`;
+  process.stdout.write('Opening browser to sign in…\n');
+  process.stdout.write(`If the browser didn't open, visit: ${page('https://platform.claude.com/oauth/code/callback')}\n`);
+  if (process.env.BROWSER) spawn(process.env.BROWSER, [page(`http://localhost:${server.address().port}/callback`)], { stdio: 'ignore' }).on('error', () => {});
+  await new Promise(() => {}); // wait for the browser
 }
 if (!args.includes('-p')) {
   console.error('fake-claude: unsupported invocation');
@@ -105,6 +148,16 @@ emit({ type: 'system', subtype: 'init', model: flag('--model') ? `claude-fake-${
 
 if (mode === 'logged-out') {
   result({ is_error: true, result: 'Not logged in · Please run /login' });
+  process.exit(1);
+}
+if (mode === 'expired') {
+  // "claude auth status" still says signed in; only using the sign-in shows it is too old.
+  emit({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: EXPIRED }] }, parent_tool_use_id: null, error: 'authentication_failed' });
+  result({ is_error: true, result: EXPIRED });
+  process.exit(1);
+}
+if (mode === 'revoked') {
+  result({ is_error: true, result: 'OAuth token revoked · Please run /login' });
   process.exit(1);
 }
 if (mode === 'limit') {

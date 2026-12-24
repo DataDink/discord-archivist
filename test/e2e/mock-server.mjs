@@ -168,6 +168,7 @@ export async function startMockServer() {
   const log = {
     discord: [], // { path, at, auth, status }
     anthropic: [], // { path, headers, body }
+    claude: [], // { path } requests for Claude's sign-in page
     rateLimitOnce: true, // answer one history request with 429 to exercise back-off
     rejectNextMessages: false, // set to make the next Claude request fail with a rate-limit error
   };
@@ -302,6 +303,26 @@ export async function startMockServer() {
     res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: 'not found' } }));
   }
 
+  /**
+   * Claude's sign-in page. The real one asks the person to approve; this one
+   * approves at once and sends the browser back to the address it was given,
+   * which is where Claude Code is listening.
+   */
+  function handleClaudeSignIn(req, res, url) {
+    log.claude.push({ path: url.pathname + url.search });
+    const back = url.searchParams.get('redirect_uri');
+    if (url.pathname !== '/oauth/authorize' || !/^http:\/\/localhost:\d+\/callback$/.test(back || '')) {
+      res.writeHead(404, { 'content-type': 'text/plain' });
+      res.end('not found');
+      return;
+    }
+    const target = new URL(back);
+    target.searchParams.set('code', 'mock-approval');
+    target.searchParams.set('state', url.searchParams.get('state') || '');
+    res.writeHead(302, { location: target.href });
+    res.end();
+  }
+
   const server = https.createServer(makeCert(), (req, res) => {
     const host = String(req.headers.host || '').split(':')[0];
     const url = new URL(req.url, `https://${host}`);
@@ -310,6 +331,7 @@ export async function startMockServer() {
     req.on('end', () => {
       try {
         if (host === 'api.anthropic.com') handleAnthropic(req, res, url, Buffer.concat(chunks).toString('utf8'));
+        else if (host === 'claude.ai') handleClaudeSignIn(req, res, url);
         else handleDiscord(req, res, url);
       } catch (error) {
         console.error('[mock server]', error);

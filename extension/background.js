@@ -12,6 +12,25 @@ onTokenChange((token) => {
   if (token) sync.pump();
 });
 
+/**
+ * Open Claude's sign-in page in a tab beside the one that asked. The address
+ * comes from Claude Code by way of the bridge; only a page at Anthropic is opened.
+ */
+async function openSignInPage({ url }, sender) {
+  let page = null;
+  try {
+    page = new URL(String(url));
+  } catch {
+    // handled below
+  }
+  if (!page || page.protocol !== 'https:' || !/(^|\.)(claude\.ai|claude\.com|anthropic\.com)$/.test(page.hostname)) {
+    throw new library.UserError('That is not a Claude sign-in page, so it was not opened.');
+  }
+  const beside = sender?.tab ? { windowId: sender.tab.windowId, index: sender.tab.index + 1, openerTabId: sender.tab.id } : {};
+  await chrome.tabs.create({ url: page.href, active: true, ...beside });
+  return true;
+}
+
 const handlers = {
   state: () => library.listState(),
   'campaign.create': library.createCampaign,
@@ -34,6 +53,7 @@ const handlers = {
   'import.messages': library.importMessages,
   'import.finish': library.importFinish,
   'data.wipe': library.wipeEverything,
+  'signin.open': openSignInPage,
   // The panel was opened or Discord was (re)loaded: refresh stale channels and resume work.
   hello: async () => {
     await sync.autoCheck();
@@ -52,7 +72,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
   Promise.resolve()
-    .then(() => handler(message.args || {}))
+    .then(() => handler(message.args || {}, sender))
     .then((result) => sendResponse({ ok: true, result }))
     .catch((error) => {
       if (!error?.userFacing) console.error('[Discord Archivist]', message.da, error);

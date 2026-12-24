@@ -8,7 +8,7 @@ import { ensureArchive as loadCampaignArchive, readyChannels, resolveCitation } 
 import { catalogTextFor } from './catalog.js';
 import { MODELS, ask, chooseMode, describeError } from './claude.js';
 import { CC_FULL_LIMIT_TOKENS, askClaudeCode, describeBridgeError, prettyModel } from './claude-code.js';
-import { createKeyForm, subscriptionSetup } from './view-settings.js';
+import { createKeyForm, signInAndTell, subscriptionSetup } from './view-settings.js';
 import { toast } from './ui.js';
 
 const SUGGESTIONS = [
@@ -383,6 +383,24 @@ export function createAskView() {
                 },
                 'Try again',
               ),
+              // The sign-in has run out: offer to renew it. Progress is shown in Settings.
+              error?.bridge && error.code === 'not-logged-in' && state.bridge.info?.canSignIn
+                ? [
+                    ' ',
+                    h(
+                      'button',
+                      {
+                        class: 'btn small primary',
+                        type: 'button',
+                        onclick: () => {
+                          setTab('settings');
+                          signInAndTell();
+                        },
+                      },
+                      'Sign in again',
+                    ),
+                  ]
+                : null,
             ),
           ),
         );
@@ -491,8 +509,8 @@ export function createAskView() {
     const key = `${kind}|${campaign?.id || ''}|${state.settings.backend}`;
 
     if (kind === 'connect' && state.settings.backend !== 'api') {
-      // Nothing is typed into this card, so it can be redrawn whenever the bridge state changes.
-      const sig = JSON.stringify(state.bridge);
+      // Nothing is typed into this card, so it can be redrawn whenever the bridge or sign-in state changes.
+      const sig = JSON.stringify([state.bridge, state.signIn]);
       if (key !== shownKey || sig !== connectSignature) {
         connectSignature = sig;
         clear(chatEl).appendChild(gateNode(kind));

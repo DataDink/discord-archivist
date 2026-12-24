@@ -42,7 +42,14 @@ What happens on each question:
 - The answer streams back to the panel, the temporary folder is deleted, and the helper exits.
 - The helper never reads or handles your Claude sign-in; Claude Code uses its own login as it does in a terminal. Questions count toward your plan's usage limits like any other Claude Code use.
 
-A note on sharing: Anthropic's terms let you sign in to Claude Code with your own subscription and run it yourself, which is all this does. They do not let third-party products offer Claude.ai login or route requests through subscription credentials. This tool never touches credentials and each person runs their own Claude Code, but whether a tool passed between friends counts as a "product" is not something the published terms settle. If anyone in the group is unsure, the API key option below is the unambiguous route.
+When Claude Code's sign-in expires, answers stop with a note saying so. Click **Sign in again**, on that note or in Settings:
+
+- The helper starts Claude Code's own sign-in (`claude auth login`), and the Archivist opens the page it names in a new tab. Approve it there. Claude Code stores the new sign-in itself, and the panel notices.
+- The only thing passed through the extension is the address of that page. The approval goes from the browser straight back to Claude Code on your computer, and only a page at Anthropic is ever opened.
+- Cancelling, or closing the tab, leaves the old sign-in as it was. Signing in from a terminal (`claude`) works as before.
+- On Windows the page opens in your default browser instead of a new Chrome tab. This path has not been tried on Windows.
+
+A note on sharing: Anthropic's terms let you sign in to Claude Code with your own subscription and run it yourself, which is all this does. They do not let third-party products offer Claude.ai login or route requests through subscription credentials. This tool never touches credentials and each person runs their own Claude Code (the **Sign in again** button runs Claude Code's own sign-in command, and the sign-in goes to Claude Code, not to the extension), but whether a tool passed between friends counts as a "product" is not something the published terms settle. If anyone in the group is unsure, the API key option below is the unambiguous route.
 
 ### An Anthropic API key
 

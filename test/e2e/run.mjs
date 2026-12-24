@@ -57,6 +57,8 @@ const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'da-e2e-profile-'));
 const bridgeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'da-e2e-bridge-'));
 const fakeClaude = path.join(root, 'test/bridge/fake-claude.mjs');
 const fakeLog = path.join(bridgeHome, 'runs.jsonl');
+// While this file exists, the stand-in Claude Code behaves as its contents say ("expired").
+const fakeState = path.join(bridgeHome, 'sign-in-state');
 const fakeRuns = () => (fs.existsSync(fakeLog) ? fs.readFileSync(fakeLog, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
 
 const server = await startMockServer();
@@ -64,12 +66,12 @@ const browser = await puppeteer.launch({
   executablePath: findChrome(),
   headless: true,
   userDataDir: profileDir,
-  env: { ...process.env, FAKE_CLAUDE_LOG: fakeLog },
+  env: { ...process.env, FAKE_CLAUDE_LOG: fakeLog, FAKE_CLAUDE_STATE: fakeState },
   defaultViewport: { width: WIDTH, height: HEIGHT, deviceScaleFactor: 2 },
   args: [
     `--disable-extensions-except=${extensionDir}`,
     `--load-extension=${extensionDir}`,
-    `--host-resolver-rules=MAP discord.com 127.0.0.1:${server.port}, MAP api.anthropic.com 127.0.0.1:${server.port}`,
+    `--host-resolver-rules=MAP discord.com 127.0.0.1:${server.port}, MAP api.anthropic.com 127.0.0.1:${server.port}, MAP claude.ai 127.0.0.1:${server.port}`,
     '--ignore-certificate-errors',
     '--no-first-run',
     '--no-default-browser-check',
@@ -450,6 +452,42 @@ try {
   check(!run2.system.includes('Bob: The Baron greets') && /Activity calendar/.test(run2.system), 'the transcript itself is not sent in this mode');
   check(run2.prompt.includes('Earlier in this conversation') && run2.prompt.includes(subQuestion) && run2.prompt.includes('demanded the amulet'), 'the earlier exchange is passed along');
   await panelFrame().evaluate(() => chrome.storage.local.set({ readMode: 'auto' }));
+
+  // ------------------------------------------------------------------------
+  step('Signing in again: when Claude Code’s sign-in has expired, it is renewed from the panel');
+  fs.writeFileSync(fakeState, 'expired');
+  await askInPanel('And who warned us about it?');
+  await waitFor(async () => /sign-in has expired/.test(await panelText()), { what: 'the expired sign-in to be reported' });
+  check(await panelFrame().evaluate(() => [...document.querySelectorAll('.notice button')].some((b) => b.textContent.trim() === 'Sign in again')), 'an answer that fails because the sign-in has expired offers to sign in again');
+  check((await answerCount()) === 2, 'and nothing is added to the conversation');
+  const pagesBefore = (await browser.pages()).length;
+  await clickByText('.notice button', 'Sign in again');
+  // The panel moves to Settings and the helper starts Claude Code's own sign-in. Its page opens
+  // in a new tab; the mock of claude.ai approves at once and sends the browser back to the
+  // address Claude Code is listening on.
+  await waitFor(() => server.log.claude.length >= 1, { what: "Claude's sign-in page to be opened" });
+  const signInPath = server.log.claude[0].path;
+  check(signInPath.startsWith('/oauth/authorize?') && /redirect_uri=http%3A%2F%2Flocalhost%3A\d+%2Fcallback/.test(signInPath), 'the sign-in page Claude Code named is opened in a browser tab', signInPath);
+  let sawToast = false;
+  await waitFor(
+    async () => {
+      sawToast ||= /Claude Code is signed in again/.test(await panelFrame().evaluate(() => [...document.querySelectorAll('.toast')].map((e) => e.textContent).join(' ')));
+      return !fs.existsSync(fakeState) && sawToast;
+    },
+    { what: 'the sign-in to finish' },
+  );
+  check(true, 'Claude Code finishes its own sign-in when the browser comes back, and the panel says so');
+  const settingsText = await panelText();
+  check(/Connected: Claude Code 9\.9\.9, Max plan/.test(settingsText) && !/sign-in page is open|Starting Claude Code/.test(settingsText) && /Sign in again/i.test(settingsText), 'Settings shows the connection, with the button to sign in again', settingsText.slice(0, 400));
+  const openTabs = await browser.pages();
+  const signInTab = openTabs.find((p) => /^http:\/\/localhost:\d+\/callback/.test(p.url()));
+  check(openTabs.length === pagesBefore + 1 && !!signInTab && server.log.claude.length === 1, 'all of it in one new tab', openTabs.map((p) => p.url()));
+  await signInTab.close();
+  await page.bringToFront();
+  await clickByText('.tab', 'Ask');
+  await clickByText('.notice button', 'Try again');
+  await waitFor(async () => (await answerCount()) === 3, { what: 'the answer after signing in again' });
+  check(/Baron demanded the amulet/.test(await lastAnswer()), 'and the question is answered once signed in again');
 
   // ------------------------------------------------------------------------
   step('Switching to an API key instead: a bad key is rejected, a good key is saved');

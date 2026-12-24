@@ -896,6 +896,12 @@ details.notes textarea {
 .notice p:last-child {
   margin-bottom: 0;
 }
+.notice.signin .row {
+  margin-top: 8px;
+}
+.signin-error {
+  color: var(--danger);
+}
 
 .md {
   overflow-wrap: anywhere;

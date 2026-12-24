@@ -4,7 +4,9 @@
 // (bridge/host.mjs, registered with Chrome by bridge/install.mjs). The helper
 // runs the Claude Code that is already installed and signed in here, with all
 // of its file/shell/web tools switched off, and streams the answer back.
-// Nothing about the Claude sign-in passes through the extension.
+// Nothing about the Claude sign-in passes through the extension: when the
+// sign-in has expired, the helper starts Claude Code's own sign-in and the
+// extension only opens the page it names.
 
 import { describeToolCall } from './archive.js';
 import { buildSystem, historyPairs, sentStamp } from './claude.js';
@@ -41,7 +43,7 @@ function connectionProblem(detail) {
  * Is everything in place to answer through Claude Code?
  * @returns {Promise<{ installed: boolean, claudeFound: boolean, loggedIn: boolean, ok: boolean,
  *   problem: null|'not-installed'|'broken'|'claude-not-found'|'not-logged-in', detail?: string,
- *   version?: string|null, plan?: string|null, method?: string|null }>}
+ *   version?: string|null, plan?: string|null, method?: string|null, canSignIn?: boolean }>}
  */
 export function bridgeStatus() {
   return new Promise((resolve) => {
@@ -81,6 +83,9 @@ export function bridgeStatus() {
         version: message.claude?.version || null,
         plan: message.auth?.plan || null,
         method: message.auth?.method || null,
+        // Signing in from the panel needs a helper that knows how (version 2 on) and a
+        // Claude Code with the "auth" commands (one that could report its sign-in).
+        canSignIn: claudeFound && Number(message.bridge) >= 2 && !!message.auth,
       });
     });
     port.onDisconnect.addListener(() => {
@@ -225,6 +230,65 @@ export function completeWithClaudeCode({ model, system, prompt, signal }) {
 }
 
 /**
+ * Sign Claude Code in again, through its own "claude auth login".
+ *
+ * The helper reports the sign-in page; `onLink(url)` is expected to open it
+ * (url is null when Claude Code opened the page in the default browser
+ * itself). Resolves once Claude Code says the sign-in worked; rejects with a
+ * BridgeError, code "cancelled" when `signal` is aborted. Stopping part-way
+ * leaves the existing sign-in as it was.
+ */
+export function signInToClaudeCode({ signal, onLink = () => {} } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new BridgeError('cancelled'));
+      return;
+    }
+    let port;
+    try {
+      port = chrome.runtime.connectNative(HOST_NAME);
+    } catch (error) {
+      reject(new BridgeError('not-installed', String(error?.message || error)));
+      return;
+    }
+    let settled = false;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(noAnswer);
+      signal?.removeEventListener('abort', onAbort);
+      try {
+        port.disconnect(); // also stops Claude Code's sign-in if it is still waiting
+      } catch {
+        // already closed
+      }
+      fn(value);
+    };
+    const onAbort = () => settle(reject, new BridgeError('cancelled'));
+    signal?.addEventListener('abort', onAbort);
+    // A helper from an older copy of the extension doesn't know this request and stays silent.
+    const noAnswer = setTimeout(() => settle(reject, new BridgeError('bridge-outdated')), 10000);
+
+    port.onMessage.addListener((message) => {
+      if (!message) return;
+      if (message.type === 'login-started') clearTimeout(noAnswer);
+      else if (message.type === 'login-link') onLink(typeof message.url === 'string' ? message.url : null);
+      else if (message.type === 'login-result') settle(resolve, message.auth || null);
+      else if (message.type === 'error') settle(reject, new BridgeError(message.code || 'login-failed', message.message));
+    });
+    port.onDisconnect.addListener(() => {
+      const detail = chrome.runtime.lastError?.message || 'The bridge closed unexpectedly.';
+      settle(reject, new BridgeError(connectionProblem(detail) === 'not-installed' ? 'not-installed' : 'disconnected', detail));
+    });
+    try {
+      port.postMessage({ type: 'login' });
+    } catch (error) {
+      settle(reject, new BridgeError('disconnected', String(error?.message || error)));
+    }
+  });
+}
+
+/**
  * Ask one question through Claude Code. Same contract as ask() in claude.js.
  * If handing over the whole archive fails outright (too large for the model's
  * context, for instance), it tries again in search mode.
@@ -255,7 +319,13 @@ export function describeBridgeError(error) {
     case 'claude-not-found':
       return "Claude Code wasn't found on this computer. Install it, then run the bridge installer again.";
     case 'not-logged-in':
-      return 'Claude Code is not signed in. Open a terminal, run “claude”, sign in with your Claude account, and try again.';
+      return 'Claude Code is not signed in, or its sign-in has expired. Sign in again, then ask once more.';
+    case 'login-failed':
+      return `The sign-in did not go through. ${error.message || ''}`.trim();
+    case 'login-timeout':
+      return 'The sign-in page was not finished in time. Nothing was changed; try again when you are ready.';
+    case 'bridge-outdated':
+      return 'The bridge on this computer belongs to an older copy of the extension and cannot sign in. Run the bridge installer again, or sign in from a terminal by running “claude”.';
     case 'disconnected':
       return `The connection to Claude Code closed unexpectedly. ${error.message || ''} If you moved the extension folder, run the bridge installer again.`;
     default:

@@ -196,6 +196,14 @@ test('bridge explains sign-in, usage-limit and missing-install problems', async 
   const loggedOut = await runHost([ask], { mode: 'logged-out' });
   assert.deepEqual(loggedOut.messages.pop(), { type: 'error', code: 'not-logged-in', message: 'Claude Code is not signed in.' });
 
+  // A sign-in that has expired still looks "logged in" to "claude auth status";
+  // it is recognised from what Claude Code says when the question fails.
+  const expired = (await runHost([ask], { mode: 'expired' })).messages.pop();
+  assert.equal(expired.code, 'not-logged-in');
+  assert.match(expired.message, /OAuth token has expired/);
+  const revoked = (await runHost([ask], { mode: 'revoked' })).messages.pop();
+  assert.equal(revoked.code, 'not-logged-in');
+
   const limited = await runHost([ask], { mode: 'limit' });
   const limitError = limited.messages.pop();
   assert.equal(limitError.code, 'failed');
@@ -214,3 +222,110 @@ test('bridge stops Claude Code when the panel disconnects', async () => {
   assert.ok(messages.some((m) => m.type === 'text'), 'partial text had been streamed');
   assert.ok(!messages.some((m) => m.type === 'result'));
 });
+
+/**
+ * Start a sign-in through the bridge host. `onLink(url, stop)` plays the person:
+ * it is called with the sign-in page the host reports, and can finish the
+ * sign-in the way a browser would or call stop() to walk away.
+ */
+async function runLogin({ mode = 'ok', startAs = 'expired', onLink = () => {} } = {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'da-bridge-test-'));
+  const stateFile = path.join(home, 'sign-in-state');
+  const loginLog = path.join(home, 'logins.jsonl');
+  if (startAs) fs.writeFileSync(stateFile, startAs);
+  fs.writeFileSync(path.join(home, 'bridge.json'), JSON.stringify({ claudeCommand: [process.execPath, fakeClaude] }));
+  const child = spawn(process.execPath, [path.join(bridgeDir, 'host.mjs'), 'chrome-extension://test/'], {
+    env: { ...process.env, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', DISCORD_ARCHIVIST_HOME: home, FAKE_CLAUDE_MODE: mode, FAKE_CLAUDE_STATE: stateFile, FAKE_CLAUDE_LOGIN_LOG: loginLog, ANTHROPIC_API_KEY: 'sk-should-not-reach-claude', BROWSER: '/usr/bin/false' },
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const messages = [];
+  let pending = Buffer.alloc(0);
+  let played = Promise.resolve();
+  child.stdout.on('data', (chunk) => {
+    pending = Buffer.concat([pending, chunk]);
+    while (pending.length >= 4 && pending.length >= 4 + pending.readUInt32LE(0)) {
+      const length = pending.readUInt32LE(0);
+      const message = JSON.parse(pending.subarray(4, 4 + length).toString('utf8'));
+      pending = pending.subarray(4 + length);
+      messages.push(message);
+      if (message.type === 'login-link') played = Promise.resolve(onLink(message.url, () => child.stdin.end()));
+    }
+  });
+  child.stdin.write(frame({ type: 'login' }));
+  const code = await new Promise((resolve) => child.on('close', resolve));
+  await played;
+  const logins = fs.existsSync(loginLog) ? fs.readFileSync(loginLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  const stillSignedOut = fs.existsSync(stateFile);
+  fs.rmSync(home, { recursive: true, force: true });
+  return { messages, code, logins, stillSignedOut };
+}
+
+/** What a browser does once the person approves: go back to the address Claude Code is listening on. */
+async function approveInBrowser(signInPage) {
+  const page = new URL(signInPage);
+  const back = new URL(page.searchParams.get('redirect_uri'));
+  back.hostname = '127.0.0.1';
+  back.searchParams.set('code', 'approved');
+  back.searchParams.set('state', page.searchParams.get('state'));
+  const response = await fetch(back);
+  return response.status;
+}
+
+test('bridge reports that it can sign in', async () => {
+  const { messages } = await runHost([{ type: 'status' }]);
+  assert.equal(messages[0].bridge, 2);
+});
+
+test('signing in again: the bridge runs Claude Code’s own sign-in and hands over only the page to open', async () => {
+  let page = null;
+  let status = null;
+  const { messages, logins, stillSignedOut } = await runLogin({
+    onLink: async (url) => {
+      page = url;
+      status = await approveInBrowser(url);
+    },
+  });
+  assert.deepEqual(messages.map((m) => m.type), ['login-started', 'login-link', 'login-result']);
+  // The page is Claude's own, and it is the one that comes back to this computer by itself
+  // (not the one printed for people to copy, which ends in a code to paste).
+  const url = new URL(page);
+  assert.equal(`${url.protocol}//${url.hostname}${url.pathname}`, 'https://claude.ai/oauth/authorize');
+  assert.match(url.searchParams.get('redirect_uri'), /^http:\/\/localhost:\d+\/callback$/);
+  assert.equal(status, 200);
+  // Afterwards: signed in, and nothing about the account is passed on.
+  assert.deepEqual(messages[2], { type: 'login-result', auth: { loggedIn: true, method: 'claude.ai', plan: 'max' } });
+  assert.equal(stillSignedOut, false);
+  // Claude Code was started as "auth login", without a stray API key, and with a page-catching
+  // script of the bridge's own in place of whatever BROWSER was set to; the script is gone afterwards.
+  assert.equal(logins.length, 1);
+  assert.deepEqual(logins[0].args.slice(-2), ['auth', 'login']);
+  assert.equal(logins[0].hasApiKey, false);
+  assert.match(logins[0].browser, /open-link\.sh$/);
+  assert.equal(fs.existsSync(path.dirname(logins[0].browser)), false);
+});
+
+test('signing in again: walking away changes nothing and stops Claude Code', async () => {
+  let page = null;
+  const started = Date.now();
+  const { messages, stillSignedOut } = await runLogin({
+    onLink: (url, stop) => {
+      page = url;
+      stop();
+    },
+  });
+  assert.ok(Date.now() - started < 15000, 'the bridge exits promptly instead of waiting for the sign-in');
+  assert.ok(!messages.some((m) => m.type === 'login-result'));
+  assert.equal(stillSignedOut, true);
+  // Nobody is listening for the browser any more.
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await assert.rejects(approveInBrowser(page));
+});
+
+test('signing in again: a failure is reported in Claude Code’s words', async () => {
+  const { messages, stillSignedOut } = await runLogin({ mode: 'login-fails', startAs: null });
+  const last = messages.pop();
+  assert.equal(last.code, 'login-failed');
+  assert.match(last.message, /Login failed: Token exchange failed/);
+  assert.equal(stillSignedOut, false);
+});
+

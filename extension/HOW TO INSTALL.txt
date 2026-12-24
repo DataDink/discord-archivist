@@ -52,6 +52,10 @@ GOOD TO KNOW
   it starts. That is normal for extensions installed this way. Close it or
   choose to keep the extension.
 
+- Answers stopped with a note that the Claude sign-in has expired? Click
+  "Sign in again" on that note, or in the Archivist's Settings. A Claude page
+  opens in a new tab; approve it and come back to Discord.
+
 - Someone in your group already scanned the channels? Ask them for a backup
   file (Settings > Back up) and use Settings > Restore from backup. You skip
   the slow first scan entirely.

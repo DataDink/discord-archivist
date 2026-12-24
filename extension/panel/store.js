@@ -3,7 +3,7 @@
 
 import { rpc } from './rpc.js';
 import { DEFAULT_MODEL, MODELS } from './claude.js';
-import { CC_MODELS, bridgeStatus } from './claude-code.js';
+import { CC_MODELS, bridgeStatus, describeBridgeError, signInToClaudeCode } from './claude-code.js';
 
 export const SETTING_DEFAULTS = {
   backend: 'subscription', // subscription (through Claude Code on this computer) | api (an Anthropic API key)
@@ -29,6 +29,9 @@ export const state = {
   location: { href: '', title: '', theme: 'dark' },
   // Whether Claude Code can be reached, for the subscription path. `info` is bridgeStatus()'s result.
   bridge: { checked: false, checking: false, info: null },
+  // Signing Claude Code in again. `link` is undefined until the sign-in page is known,
+  // then its address, or null when Claude Code opened the page in the default browser itself.
+  signIn: { active: false, link: undefined, error: null, done: false },
 };
 
 const listeners = new Set();
@@ -101,6 +104,50 @@ export async function checkBridge() {
   state.bridge = { checked: true, checking: false, info };
   changed();
   return info;
+}
+
+let signInStop = null;
+
+/** Ask the background worker to open the sign-in page in a tab next to this one. */
+export function openSignInPage() {
+  const url = state.signIn.link;
+  if (!url) return;
+  rpc('signin.open', { url }).catch((error) => {
+    state.signIn = { ...state.signIn, error: error.message };
+    changed();
+  });
+}
+
+/**
+ * Sign Claude Code in again (when its sign-in has expired, or it never was
+ * signed in). Opens Claude's sign-in page in a new tab and waits for Claude
+ * Code to say it worked. Progress is in state.signIn.
+ */
+export async function startSignIn() {
+  if (state.signIn.active) return;
+  signInStop = new AbortController();
+  state.signIn = { active: true, link: undefined, error: null, done: false };
+  changed();
+  try {
+    await signInToClaudeCode({
+      signal: signInStop.signal,
+      onLink: (url) => {
+        state.signIn = { ...state.signIn, link: url };
+        changed();
+        openSignInPage();
+      },
+    });
+    state.signIn = { active: false, link: undefined, error: null, done: true };
+  } catch (error) {
+    state.signIn = { active: false, link: undefined, error: describeBridgeError(error), done: false }; // null when stopped on purpose
+  }
+  signInStop = null;
+  changed();
+  await checkBridge();
+}
+
+export function cancelSignIn() {
+  signInStop?.abort();
 }
 
 /** Can the Archivist answer right now, with the way of reaching Claude that is selected? */

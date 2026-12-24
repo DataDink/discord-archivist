@@ -2,7 +2,7 @@
 
 import { add, clear, formatCount, h, icon } from './dom.js';
 import { rpc } from './rpc.js';
-import { checkBridge, refreshLibrary, saveSettings, state } from './store.js';
+import { cancelSignIn, checkBridge, openSignInPage, refreshLibrary, saveSettings, startSignIn, state } from './store.js';
 import { MODELS, describeError, testApiKey } from './claude.js';
 import { CC_MODELS } from './claude-code.js';
 import { forgetCatalogs } from './catalog.js';
@@ -77,9 +77,51 @@ function link(href, text) {
   return h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, text);
 }
 
+/** Start signing Claude Code in again, and say so when it has worked. */
+export function signInAndTell() {
+  return startSignIn().then(() => {
+    if (state.signIn.done) toast('Claude Code is signed in again.');
+  });
+}
+
+/**
+ * The button that signs Claude Code in again or, while a sign-in is under
+ * way, what is happening and how to stop it. Reads state.signIn; rebuild it
+ * when that changes.
+ */
+export function signInControls({ label = 'Sign in again', primary = false } = {}) {
+  const { active, link, error } = state.signIn;
+  if (active) {
+    const waiting =
+      link === undefined
+        ? 'Starting Claude Code’s sign-in…'
+        : link
+          ? 'Claude’s sign-in page is open in a new tab. Approve it there; this page notices by itself.'
+          : 'Claude Code opened its sign-in page in your default browser. Approve it there; this page notices by itself.';
+    return h(
+      'div',
+      { class: 'notice soft signin' },
+      h('p', null, waiting),
+      h(
+        'div',
+        { class: 'row' },
+        link ? h('button', { class: 'btn small', type: 'button', onclick: () => openSignInPage() }, 'Open the page again') : null,
+        h('button', { class: 'btn small', type: 'button', onclick: () => cancelSignIn() }, 'Cancel'),
+      ),
+    );
+  }
+  return h(
+    'div',
+    { class: 'signin' },
+    h('button', { class: `btn small${primary ? ' primary' : ''}`, type: 'button', onclick: () => signInAndTell() }, icon('person', 13), label),
+    error ? h('p', { class: 'help signin-error' }, error) : null,
+  );
+}
+
 /**
  * The three things the subscription path needs, with what to do about the
- * first one that is missing. Reads state.bridge; rebuild it when that changes.
+ * first one that is missing. Reads state.bridge and state.signIn; rebuild it
+ * when either changes.
  */
 export function subscriptionSetup() {
   const { checked, checking, info } = state.bridge;
@@ -117,7 +159,10 @@ export function subscriptionSetup() {
     {
       done: !!info?.loggedIn,
       title: 'Sign in to Claude Code',
-      help: ['Open a terminal, run ', h('code', null, 'claude'), ', and sign in with your Claude account.'],
+      help: info?.canSignIn
+        ? ['Sign in with your Claude account. This opens Claude’s sign-in page in a new tab. (Or open a terminal, run ', h('code', null, 'claude'), ', and sign in there.)']
+        : ['Open a terminal, run ', h('code', null, 'claude'), ', and sign in with your Claude account.'],
+      action: info?.canSignIn ? () => signInControls({ label: 'Sign in', primary: true }) : null,
     },
   ];
   const current = steps.findIndex((step) => !step.done);
@@ -133,7 +178,13 @@ export function subscriptionSetup() {
           'li',
           { class: step.done ? 'done' : i === current ? 'current' : 'later' },
           h('span', { class: 'mark' }, step.done ? icon('check', 13) : String(i + 1)),
-          h('div', { class: 'grow' }, h('div', { class: 'title' }, step.title), !step.done && i === current && checked ? h('p', { class: 'help' }, step.help) : null),
+          h(
+            'div',
+            { class: 'grow' },
+            h('div', { class: 'title' }, step.title),
+            !step.done && i === current && checked ? h('p', { class: 'help' }, step.help) : null,
+            !step.done && i === current && checked && step.action ? step.action() : null,
+          ),
         ),
       ),
     ),
@@ -251,6 +302,15 @@ export function createSettingsView() {
           info.method && info.method !== 'claude.ai'
             ? h('p', { class: 'help' }, 'Note: Claude Code on this computer is signed in with an API account, not a Claude subscription, so questions are billed to that account.')
             : null,
+          // A sign-in that has expired still shows as connected here; it only fails when a question is asked.
+          info.canSignIn
+            ? h(
+                'div',
+                { style: { marginTop: '10px' } },
+                signInControls(),
+                state.signIn.active ? null : h('p', { class: 'help' }, 'For when answers stop because Claude Code’s sign-in has expired. It opens Claude’s sign-in page in a new tab and finishes by itself.'),
+              )
+            : h('p', { class: 'help' }, ['If Claude Code’s sign-in expires, open a terminal, run ', h('code', null, 'claude'), ' and sign in again.']),
         );
       } else {
         add(card, h('div', { style: { marginTop: '10px' } }), subscriptionSetup());
@@ -480,7 +540,7 @@ export function createSettingsView() {
   function update() {
     if (state.tab !== 'settings') return;
     const s = state.settings;
-    const signature = JSON.stringify([s.backend, s.ccModel, state.bridge, s.apiKey, s.model, s.readMode, s.pace, s.autoCheck, s.paused, state.lib.channels.length, state.lib.channels.reduce((sum, c) => sum + (c.count || 0), 0)]);
+    const signature = JSON.stringify([s.backend, s.ccModel, state.bridge, state.signIn, s.apiKey, s.model, s.readMode, s.pace, s.autoCheck, s.paused, state.lib.channels.length, state.lib.channels.reduce((sum, c) => sum + (c.count || 0), 0)]);
     if (signature === lastSignature) return;
     // Leave the key field alone while someone is typing in it.
     const focused = document.activeElement;

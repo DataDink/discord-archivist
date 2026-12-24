@@ -5,10 +5,13 @@
 // through your Claude subscription. It runs the Claude Code that is already
 // installed and signed in on this computer ("claude -p"), passes the question
 // in, streams the answer back to the panel, and exits. One question per run.
+// It can also start Claude Code's own sign-in ("claude auth login") when the
+// sign-in has expired, and report back when that is done.
 //
 // What it does NOT do:
 //   - It never reads, copies or sends your Claude sign-in. Claude Code handles
-//     its own login exactly as it does in a terminal.
+//     its own login exactly as it does in a terminal. When signing in again,
+//     the only thing passed along is the address of Claude's sign-in page.
 //   - It gives Claude no access to your files, shell or the web: every built-in
 //     tool is switched off. For large campaigns it offers only the two archive
 //     lookup tools (see archive-mcp.mjs).
@@ -24,10 +27,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const BRIDGE_VERSION = 1;
+const BRIDGE_VERSION = 2; // 2: can start Claude Code's sign-in
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = process.env.DISCORD_ARCHIVIST_HOME || path.join(os.homedir(), '.discord-archivist');
 const MAX_TURNS = 16;
+const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
+// Claude Code's own words for "the sign-in is missing, expired or was revoked".
+const SIGN_IN_PROBLEM = /Please run \/login|Not logged in|Failed to authenticate|OAuth token (?:revoked|has expired)/i;
 const IS_WINDOWS = process.platform === 'win32';
 
 // ---- Talking to the panel -------------------------------------------------------
@@ -241,6 +247,7 @@ async function ask(request, entries) {
   let newMessage = false;
   let stderrTail = '';
   let spawnError = null;
+  let signInFailed = false;
 
   const onEvent = (event) => {
     if (event.type === 'system' && event.subtype === 'init') {
@@ -260,6 +267,7 @@ async function ask(request, entries) {
         send({ type: 'text', text: lead + e.delta.text });
       }
     } else if (event.type === 'assistant' && !event.parent_tool_use_id) {
+      if (event.error === 'authentication_failed') signInFailed = true;
       for (const block of event.message?.content || []) {
         if (block.type === 'tool_use') {
           lookups++;
@@ -319,13 +327,134 @@ async function ask(request, entries) {
   }
 
   // Something went wrong. Work out whether it is the sign-in before reporting.
+  // A sign-in that has expired still counts as "logged in" to "claude auth
+  // status", so what Claude Code said about the failure is looked at too.
+  const detail = (typeof result?.result === 'string' && result.result.trim()) || stderrTail.trim() || (spawnError ? spawnError.message : `Claude Code stopped unexpectedly (exit code ${exitCode}).`);
   const auth = await authStatus(command);
   if (auth && !auth.loggedIn) {
     finish({ type: 'error', code: 'not-logged-in', message: 'Claude Code is not signed in.' });
     return;
   }
-  const detail = (typeof result?.result === 'string' && result.result.trim()) || stderrTail.trim() || (spawnError ? spawnError.message : `Claude Code stopped unexpectedly (exit code ${exitCode}).`);
+  if (signInFailed || SIGN_IN_PROBLEM.test(detail)) {
+    finish({ type: 'error', code: 'not-logged-in', message: detail.slice(0, 600) });
+    return;
+  }
   finish({ type: 'error', code: 'failed', message: detail.slice(0, 1500) });
+}
+
+// ---- Signing in again ------------------------------------------------------------
+
+/** Only a web page at Anthropic is ever handed on as a sign-in page. */
+function isSignInAddress(text) {
+  try {
+    const url = new URL(text);
+    return url.protocol === 'https:' && /(^|\.)(claude\.ai|claude\.com|anthropic\.com)$/.test(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Run Claude Code's own sign-in ("claude auth login") and wait for it.
+ *
+ * Claude Code opens a sign-in page in the browser, listens on this computer
+ * for the browser coming back from it, and stores the new sign-in itself. It
+ * replaces the stored sign-in only when that succeeds, so stopping part-way
+ * changes nothing.
+ *
+ * Messages sent: "login-started" at once, "login-link" when the sign-in page
+ * is known (url is null when Claude Code opened the page itself), and then
+ * "login-result" or an error.
+ */
+async function login() {
+  const command = findClaude();
+  if (!command) {
+    finish({ type: 'error', code: 'claude-not-found', message: 'Claude Code was not found on this computer.' });
+    return;
+  }
+  workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-archivist-'));
+  const [file, ...lead] = command;
+  const options = spawnOptions(file);
+
+  // Claude Code opens the page with the program named in BROWSER, or else in
+  // the system's default browser. Naming a small script of our own means the
+  // page's address comes back here, so the panel can open it in the browser
+  // the person is already using. (Not done on Windows, where Claude Code opens
+  // the default browser as usual.)
+  const linkFile = path.join(workDir, 'link.txt');
+  if (!IS_WINDOWS) {
+    const catcher = path.join(workDir, 'open-link.sh');
+    const quoted = `'${linkFile.replace(/'/g, `'\\''`)}'`;
+    fs.writeFileSync(catcher, `#!/bin/sh\nprintf '%s' "$1" > ${quoted}\n`, { mode: 0o700 });
+    options.env.BROWSER = catcher;
+  }
+
+  child = spawn(file, quoteForShell([...lead, 'auth', 'login'], file), { ...options, cwd: workDir, stdio: ['ignore', 'pipe', 'pipe'] });
+  send({ type: 'login-started' });
+
+  let output = '';
+  let stderrTail = '';
+  let spawnError = null;
+  let linkSent = false;
+  let timedOut = false;
+  let openingSince = null;
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    output = (output + chunk).slice(-4000);
+    if (openingSince === null && /Opening browser/i.test(output)) openingSince = Date.now();
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    stderrTail = (stderrTail + chunk).slice(-2000);
+  });
+  child.on('error', (error) => {
+    spawnError = error;
+  });
+
+  const watch = setInterval(() => {
+    if (linkSent) return;
+    let address = '';
+    try {
+      address = fs.readFileSync(linkFile, 'utf8').trim();
+    } catch {
+      // not written yet
+    }
+    if (isSignInAddress(address)) {
+      linkSent = true;
+      send({ type: 'login-link', url: address });
+    } else if (openingSince !== null && Date.now() - openingSince > (IS_WINDOWS ? 300 : 4000)) {
+      // Claude Code said it was opening the browser but our script was not
+      // used: it opened the page in the default browser itself.
+      linkSent = true;
+      send({ type: 'login-link', url: null });
+    }
+  }, 150);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      child.kill();
+    } catch {
+      // already gone
+    }
+  }, LOGIN_TIMEOUT_MS);
+
+  const exitCode = await new Promise((resolve) => child.on('close', (code) => resolve(code)));
+  clearInterval(watch);
+  clearTimeout(timer);
+  if (cancelled) {
+    finish({ type: 'error', code: 'cancelled', message: 'Stopped.' });
+    return;
+  }
+  if (timedOut) {
+    finish({ type: 'error', code: 'login-timeout', message: 'The sign-in page was not finished within ten minutes.' });
+    return;
+  }
+  if (exitCode === 0) {
+    finish({ type: 'login-result', auth: await authStatus(command) });
+    return;
+  }
+  const detail = stderrTail.trim() || (spawnError ? spawnError.message : output.trim().split('\n').pop() || `Claude Code stopped (exit code ${exitCode}).`);
+  finish({ type: 'error', code: 'login-failed', message: detail.replace(/https?:\/\/\S+/g, '(link)').slice(0, 600) });
 }
 
 // ---- Incoming messages -----------------------------------------------------------
@@ -351,6 +480,9 @@ function onMessage(message) {
   } else if (message.type === 'ask') {
     started = true;
     ask(message, entries).catch((error) => finish({ type: 'error', code: 'failed', message: String(error?.message || error) }));
+  } else if (message.type === 'login') {
+    started = true;
+    login().catch((error) => finish({ type: 'error', code: 'login-failed', message: String(error?.message || error) }));
   }
 }
 
