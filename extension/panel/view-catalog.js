@@ -3,13 +3,13 @@
 
 import { add, clear, formatCount, formatDate, formatTokens, h, icon } from './dom.js';
 import { tellHost } from './rpc.js';
-import { activeCampaign, changed, claudeReady, setTab, state } from './store.js';
+import { activeCampaign, changed, claudeReady, saveSettings, setTab, state } from './store.js';
 import { ensureArchive, readyChannels } from './archive.js';
 import { buildCatalog, cachedCatalog, loadCatalog, mentionsFor, planBuild, planReview, reviewCatalog, saveCatalog } from './catalog.js';
 import { describeError } from './claude.js';
 import { describeBridgeError } from './claude-code.js';
 import { confirmDialog, toast } from './ui.js';
-import { KINDS, makeEntity, normalizeName, tagsOf, unreadCount } from '../src/shared/catalog.js';
+import { KINDS, SORTS, countConnections, makeEntity, normalizeName, sortEntities, tagsOf, unreadCount } from '../src/shared/catalog.js';
 
 function isTextEntry(el) {
   return !!el && (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || (el.tagName === 'INPUT' && el.type === 'text'));
@@ -27,6 +27,7 @@ export function createCatalogView({ askAbout }) {
 
   const ui = {
     filter: '',
+    filterCollapsed: new Set(), // categories folded away during the current filter only
     open: new Set(), // expanded entry ids
     editing: null, // entry id, or 'new'
     archive: null,
@@ -219,10 +220,31 @@ export function createCatalogView({ askAbout }) {
     tellHost({ type: 'navigate', path: `/channels/${channel.guildId || '@me'}/${channel.id}/${doc.id}` });
   }
 
-  function entityItem(campaign, record, entity, mentions) {
+  /** What is shown at the right of an entry: the thing the list is ordered by. */
+  function badge(ctx, entity) {
+    const stats = ctx.mentions?.get(entity.id);
+    switch (ctx.sort.by) {
+      case 'recent':
+        return stats?.last ? { text: formatDate(stats.last.ts), title: 'Latest mention' } : null;
+      case 'first':
+        return stats?.first ? { text: formatDate(stats.first.ts), title: 'First mention' } : null;
+      case 'links': {
+        const n = ctx.connections.get(entity.id) || 0;
+        return n ? { text: `${formatCount(n)} link${n === 1 ? '' : 's'}`, title: 'Entries this one is connected to' } : null;
+      }
+      case 'added':
+        return entity.createdAt ? { text: formatDate(entity.createdAt), title: 'Added to the catalog' } : null;
+      default:
+        return stats?.count ? { text: formatCount(stats.count), title: 'Messages that mention this entry' } : null;
+    }
+  }
+
+  function entityItem(ctx, entity) {
+    const { campaign, record, mentions } = ctx;
     if (ui.editing === entity.id) return h('li', { class: 'entity open' }, editForm(campaign, record, entity));
     const open = ui.open.has(entity.id);
     const stats = mentions?.get(entity.id);
+    const beside = badge(ctx, entity);
 
     const row = h(
       'button',
@@ -236,7 +258,7 @@ export function createCatalogView({ askAbout }) {
           // Swap this one entry where it stands and keep the focus on it.
           // Drawing the whole list again while one of its rows has the focus
           // makes the browser move the scroll position.
-          const next = entityItem(campaign, record, entity, mentions);
+          const next = entityItem(ctx, entity);
           item.replaceWith(next);
           next.querySelector('.entity-row')?.focus({ preventScroll: true });
         },
@@ -249,7 +271,7 @@ export function createCatalogView({ askAbout }) {
         entity.summary ? h('div', { class: 'entity-summary' }, entity.summary) : null,
         tagsOf(entity).length ? h('div', { class: 'entity-tags' }, tagsOf(entity).map((tag) => h('span', { class: 'tag' }, tag))) : null,
       ),
-      stats?.count ? h('div', { class: 'entity-count', title: 'Messages that mention this entry' }, formatCount(stats.count)) : null,
+      beside ? h('div', { class: 'entity-count', title: beside.title }, beside.text) : null,
     );
     const item = h('li', { class: `entity${open ? ' open' : ''}`, dataset: { id: entity.id } }, row);
     if (!open) return item;
@@ -314,6 +336,83 @@ export function createCatalogView({ askAbout }) {
     return item;
   }
 
+  // ---- Order and categories ---------------------------------------------------------
+
+  function sortSetting() {
+    const by = SORTS.some((sort) => sort.id === state.settings.catalogSort) ? state.settings.catalogSort : SORTS[0].id;
+    return { by, reverse: !!state.settings.catalogReverse };
+  }
+
+  /**
+   * Is a category folded away? The choice is remembered. While a filter is
+   * typed, every category starts open (a match is never hidden) and folding
+   * one lasts only until the filter is cleared.
+   */
+  function isCollapsed(kindId, filtering) {
+    return filtering ? ui.filterCollapsed.has(kindId) : (state.settings.catalogCollapsed || []).includes(kindId);
+  }
+
+  function toggleCollapsed(kindId, filtering) {
+    if (filtering) {
+      if (!ui.filterCollapsed.delete(kindId)) ui.filterCollapsed.add(kindId);
+      return;
+    }
+    const folded = new Set(state.settings.catalogCollapsed || []);
+    if (!folded.delete(kindId)) folded.add(kindId);
+    saveSettings({ catalogCollapsed: [...folded] }).catch(() => {});
+  }
+
+  /** Everything drawing the list needs, worked out once per redraw. */
+  function listContext(campaign, record) {
+    return {
+      campaign,
+      record,
+      needle: ui.filter.trim().toLowerCase(),
+      mentions: ui.archive && ui.archiveFor === archiveKey(campaign) ? mentionsFor(ui.archive, record) : null,
+      connections: countConnections(record.entities),
+      sort: sortSetting(),
+    };
+  }
+
+  /** One category: a header that folds it, and its entries in the chosen order. Null when nothing in it matches. */
+  function groupSection(ctx, kind) {
+    const { needle } = ctx;
+    const matches = (e) => !needle || [e.name, ...e.aliases, ...tagsOf(e), e.summary, ...e.links.map((l) => l.to)].some((text) => text.toLowerCase().includes(needle));
+    const entries = sortEntities(
+      ctx.record.entities.filter((e) => e.kind === kind.id && matches(e)),
+      { ...ctx.sort, mentions: ctx.mentions, connections: ctx.connections },
+    );
+    if (!entries.length) return null;
+    const collapsed = isCollapsed(kind.id, !!needle);
+
+    const head = h(
+      'button',
+      {
+        class: 'section-title group-head',
+        type: 'button',
+        'aria-expanded': String(!collapsed),
+        title: collapsed ? 'Show this category' : 'Hide this category',
+        onclick: () => {
+          const before = head.getBoundingClientRect().top;
+          toggleCollapsed(kind.id, !!needle);
+          // As with a single entry: swap this one category where it stands.
+          const next = groupSection(ctx, kind);
+          section.replaceWith(next);
+          const nextHead = next.querySelector('.group-head');
+          // Keep the header where it was clicked. Folding a long category from
+          // its header pinned at the top would otherwise leave the view far
+          // down the list, with the header out of sight above.
+          scroll.scrollTop += nextHead.getBoundingClientRect().top - before;
+          nextHead.focus({ preventScroll: true });
+        },
+      },
+      chevron(),
+      `${kind.label} (${formatCount(entries.length)})`,
+    );
+    const section = h('section', { class: `catalog-group${collapsed ? ' collapsed' : ''}`, dataset: { kind: kind.id } }, head, collapsed ? null : h('ul', { class: 'entities' }, entries.map((e) => entityItem(ctx, e))));
+    return section;
+  }
+
   function renderList() {
     if (!listEl) return;
     const campaign = activeCampaign();
@@ -323,20 +422,61 @@ export function createCatalogView({ askAbout }) {
     const top = scroll.scrollTop;
     clear(listEl);
     if (!record) return;
-    const mentions = ui.archive && ui.archiveFor === archiveKey(campaign) ? mentionsFor(ui.archive, record) : null;
-    const needle = ui.filter.trim().toLowerCase();
-    const matches = (e) => !needle || [e.name, ...e.aliases, ...tagsOf(e), e.summary, ...e.links.map((l) => l.to)].some((text) => text.toLowerCase().includes(needle));
-    const count = (e) => mentions?.get(e.id)?.count || 0;
-
-    let shown = 0;
-    for (const kind of KINDS) {
-      const group = record.entities.filter((e) => e.kind === kind.id && matches(e)).sort((a, b) => count(b) - count(a) || a.name.localeCompare(b.name));
-      if (!group.length) continue;
-      shown += group.length;
-      add(listEl, h('div', { class: 'section-title' }, `${kind.label} (${group.length})`), h('ul', { class: 'entities' }, group.map((e) => entityItem(campaign, record, e, mentions))));
-    }
-    if (!shown && needle) add(listEl, h('p', { class: 'muted' }, `Nothing in the catalog matches “${ui.filter.trim()}”.`));
+    const ctx = listContext(campaign, record);
+    const groups = KINDS.map((kind) => groupSection(ctx, kind)).filter(Boolean);
+    add(listEl, groups);
+    if (!groups.length && ctx.needle) add(listEl, h('p', { class: 'muted' }, `Nothing in the catalog matches “${ui.filter.trim()}”.`));
     scroll.scrollTop = top;
+  }
+
+  /** The filter box, and how each category is ordered. */
+  function toolsRow() {
+    const direction = h('button', { class: 'btn', type: 'button', title: 'Reverse the order' });
+    const describe = () => {
+      const now = sortSetting();
+      direction.textContent = SORTS.find((sort) => sort.id === now.by).directions[now.reverse ? 1 : 0];
+    };
+    describe();
+    direction.addEventListener('click', () => {
+      saveSettings({ catalogReverse: !sortSetting().reverse }).catch(() => {});
+      describe();
+      renderList();
+    });
+    return h(
+      'div',
+      { class: 'catalog-tools' },
+      h('input', {
+        class: 'input catalog-filter',
+        type: 'text',
+        value: ui.filter,
+        placeholder: 'Filter by name or tag…',
+        'aria-label': 'Filter the catalog',
+        oninput: (event) => {
+          ui.filter = event.target.value;
+          if (!ui.filter.trim()) ui.filterCollapsed.clear();
+          renderList();
+        },
+      }),
+      h(
+        'div',
+        { class: 'catalog-sort' },
+        h(
+          'select',
+          {
+            'aria-label': 'Sort by',
+            title: 'What each category is ordered by',
+            onchange: (event) => {
+              // A new order starts in its usual direction.
+              saveSettings({ catalogSort: event.target.value, catalogReverse: false }).catch(() => {});
+              describe();
+              renderList();
+            },
+          },
+          SORTS.map((sort) => h('option', { value: sort.id, selected: sort.id === sortSetting().by }, sort.label)),
+        ),
+        direction,
+      ),
+    );
   }
 
   // ---- Page -----------------------------------------------------------------------
@@ -477,20 +617,7 @@ export function createCatalogView({ askAbout }) {
     if (ui.editing === 'new') add(scroll, h('div', { class: 'card' }, h('h2', { style: { marginBottom: '10px' } }, 'New entry'), editForm(campaign, record, null)));
 
     if (record.entities.length) {
-      add(
-        scroll,
-        h('input', {
-          class: 'input',
-          type: 'text',
-          value: ui.filter,
-          placeholder: 'Filter by name or tag…',
-          'aria-label': 'Filter the catalog',
-          oninput: (event) => {
-            ui.filter = event.target.value;
-            renderList();
-          },
-        }),
-      );
+      add(scroll, toolsRow());
       listEl = h('div', { class: 'catalog-list' });
       add(scroll, listEl);
       renderList();

@@ -10,7 +10,9 @@ import {
   buildExtractionPrompt,
   buildReviewPrompt,
   chunkArchive,
+  SORTS,
   computeMentions,
+  countConnections,
   findMissingNames,
   findUntagged,
   makeEntity,
@@ -19,6 +21,7 @@ import {
   parseExtraction,
   renderCatalog,
   seedPlayers,
+  sortEntities,
   unreadCount,
 } from '../../extension/src/shared/catalog.js';
 
@@ -258,3 +261,50 @@ test('the review request lists missing names and untagged entries with sample me
   assert.match(prompt, /1\. Annie Drakulya \(npc\): Hostess of the Hall of Mirrors\.\n   \[#session-logs 2024-04-02\] Dana: Session 3\./);
   assert.ok(!buildReviewPrompt({ entities: catalog, missing, untagged: [] }).includes('have no tags yet'));
 });
+
+test('connections are counted in both directions, once per pair', () => {
+  const baron = makeEntity({ name: 'The Baron', kind: 'npc', aliases: ['Lord Vey'], links: [{ relation: 'rules', to: 'Blackwater Keep' }, { relation: 'hunts', to: 'Shade' }, { relation: 'fears', to: 'The Lich' }] });
+  const keep = makeEntity({ name: 'Blackwater Keep', kind: 'place', links: [{ relation: 'ruled by', to: 'lord vey' }] });
+  const shade = makeEntity({ name: 'Shade', kind: 'character', links: [{ relation: 'is', to: 'Shade' }] });
+  const hermit = makeEntity({ name: 'The Hermit', kind: 'npc' });
+  const counts = countConnections([baron, keep, shade, hermit]);
+  // The Baron: the keep, Shade, and a name that has no entry. The keep points back under an alias: still one pair.
+  assert.deepEqual([counts.get(baron.id), counts.get(keep.id), counts.get(shade.id), counts.get(hermit.id)], [3, 1, 1, 0]);
+});
+
+test('entries can be ordered by name, mentions, dates, connections and when they were added', () => {
+  const index = buildIndex(entriesFrom(LOG)[0].messages);
+  const baron = makeEntity({ name: 'The Baron', kind: 'npc', aliases: ['Lord Vey'], links: [{ relation: 'rules', to: 'Blackwater Keep' }] }, 3000);
+  const keep = makeEntity({ name: 'Blackwater Keep', kind: 'place' }, 1000);
+  const order = makeEntity({ name: 'Order of the Silver Flame', kind: 'faction' }, 2000);
+  const amulet = makeEntity({ name: 'an Amulet', kind: 'item', links: [{ relation: 'wanted by', to: 'The Baron' }, { relation: 'hidden by', to: 'Shade' }] }, 4000);
+  const ghost = makeEntity({ name: 'Zed the Unseen', kind: 'npc' }, 5000);
+  const all = [ghost, order, baron, amulet, keep];
+  const mentions = computeMentions(all, index);
+  const connections = countConnections(all);
+  const names = (opts) => sortEntities(all, { mentions, connections, ...opts }).map((e) => e.name);
+
+  // Mention counts here: Baron 3 (two by name, one as Lord Vey), amulet 2, order 2, keep 1, Zed 0.
+  assert.deepEqual(names({ by: 'mentions' }), ['The Baron', 'an Amulet', 'Order of the Silver Flame', 'Blackwater Keep', 'Zed the Unseen']);
+  assert.deepEqual(names({ by: 'mentions', reverse: true }), ['Zed the Unseen', 'Blackwater Keep', 'an Amulet', 'Order of the Silver Flame', 'The Baron']);
+
+  // By name, a leading "The" or "an" is not what an entry is filed under.
+  assert.deepEqual(names({ by: 'name' }), ['an Amulet', 'The Baron', 'Blackwater Keep', 'Order of the Silver Flame', 'Zed the Unseen']);
+  assert.deepEqual(names({ by: 'name', reverse: true }), ['Zed the Unseen', 'Order of the Silver Flame', 'Blackwater Keep', 'The Baron', 'an Amulet']);
+
+  // By date, an entry that is never mentioned has no date and comes last either way.
+  assert.deepEqual(names({ by: 'recent' }), ['Order of the Silver Flame', 'The Baron', 'an Amulet', 'Blackwater Keep', 'Zed the Unseen']);
+  assert.deepEqual(names({ by: 'recent', reverse: true }), ['Blackwater Keep', 'an Amulet', 'The Baron', 'Order of the Silver Flame', 'Zed the Unseen']);
+  // The amulet and the Baron first appear in the same message; the name settles it.
+  assert.deepEqual(names({ by: 'first' }), ['Blackwater Keep', 'an Amulet', 'The Baron', 'Order of the Silver Flame', 'Zed the Unseen']);
+
+  assert.deepEqual(names({ by: 'links' }), ['an Amulet', 'The Baron', 'Blackwater Keep', 'Order of the Silver Flame', 'Zed the Unseen']);
+  assert.deepEqual(names({ by: 'added' }), ['Zed the Unseen', 'an Amulet', 'The Baron', 'Order of the Silver Flame', 'Blackwater Keep']);
+  assert.deepEqual(names({ by: 'added', reverse: true }), ['Blackwater Keep', 'Order of the Silver Flame', 'The Baron', 'an Amulet', 'Zed the Unseen']);
+
+  // An order that isn't known falls back to the name; nothing is lost or changed in place.
+  assert.deepEqual(names({ by: 'nonsense' }), names({ by: 'name' }));
+  assert.deepEqual(all.map((e) => e.name), ['Zed the Unseen', 'Order of the Silver Flame', 'The Baron', 'an Amulet', 'Blackwater Keep']);
+  assert.ok(SORTS.every((s) => s.directions.length === 2) && SORTS[0].id === 'mentions');
+});
+

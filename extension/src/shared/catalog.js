@@ -439,6 +439,94 @@ export function computeMentions(entities, index) {
   return result;
 }
 
+// ---- Order ------------------------------------------------------------------------
+
+/**
+ * The ways a category's entries can be ordered. `directions` describes the
+ * usual order and the reversed one, in words a person can read.
+ */
+export const SORTS = [
+  { id: 'mentions', label: 'Mentions', directions: ['Most first', 'Fewest first'] },
+  { id: 'name', label: 'Name', directions: ['A to Z', 'Z to A'] },
+  { id: 'recent', label: 'Latest mention', directions: ['Newest first', 'Oldest first'] },
+  { id: 'first', label: 'First mention', directions: ['Earliest first', 'Latest first'] },
+  { id: 'links', label: 'Connections', directions: ['Most first', 'Fewest first'] },
+  { id: 'added', label: 'Date added', directions: ['Newest first', 'Oldest first'] },
+];
+
+// What each order compares, and whether its usual direction is largest first.
+// A value of null means "nothing to go on" (for instance, never mentioned).
+const SORT_RULES = {
+  mentions: { largestFirst: true, value: (e, ctx) => ctx.mentions?.get(e.id)?.count ?? 0 },
+  recent: { largestFirst: true, value: (e, ctx) => ctx.mentions?.get(e.id)?.last?.ts ?? null },
+  first: { largestFirst: false, value: (e, ctx) => ctx.mentions?.get(e.id)?.first?.ts ?? null },
+  links: { largestFirst: true, value: (e, ctx) => ctx.connections?.get(e.id) ?? 0 },
+  added: { largestFirst: true, value: (e) => e.createdAt || null },
+};
+
+const nameOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+/**
+ * How many other entries each entry is connected to, counting connections in
+ * both directions (who it points at, and who points at it). A pair that point
+ * at each other count once. Connections to names with no entry count too.
+ *
+ * @returns {Map<string, number>} entity id -> number of connections
+ */
+export function countConnections(entities) {
+  const idByName = new Map();
+  for (const entity of entities) {
+    for (const name of [entity.name, ...entity.aliases]) {
+      const key = normalizeName(name);
+      if (key && !idByName.has(key)) idByName.set(key, entity.id);
+    }
+  }
+  const connected = new Map(entities.map((e) => [e.id, new Set()]));
+  for (const entity of entities) {
+    for (const link of entity.links) {
+      const key = normalizeName(link.to);
+      if (!key) continue;
+      const target = idByName.get(key);
+      if (target === entity.id) continue;
+      connected.get(entity.id).add(target || `name:${key}`);
+      if (target) connected.get(target).add(entity.id);
+    }
+  }
+  return new Map([...connected].map(([id, set]) => [id, set.size]));
+}
+
+/**
+ * Entries in the chosen order (a new array). Names sort without a leading
+ * "The", and are what ties fall back to. Entries an order has nothing to go on
+ * for, such as one that is never mentioned when ordering by date, come last in
+ * either direction.
+ *
+ * @param {Array<object>} entities
+ * @param {object} [opts]
+ * @param {string} [opts.by]           an id from SORTS
+ * @param {boolean} [opts.reverse]
+ * @param {Map|null} [opts.mentions]    computeMentions()' result
+ * @param {Map|null} [opts.connections] countConnections()' result
+ */
+export function sortEntities(entities, { by = 'mentions', reverse = false, mentions = null, connections = null } = {}) {
+  const keys = new Map(entities.map((e) => [e.id, normalizeName(e.name)]));
+  const byName = (a, b) => nameOrder.compare(keys.get(a.id), keys.get(b.id)) || nameOrder.compare(a.name, b.name);
+  const rule = SORT_RULES[by];
+  if (!rule) {
+    const sorted = [...entities].sort(byName);
+    return reverse ? sorted.reverse() : sorted;
+  }
+  const ctx = { mentions, connections };
+  const values = new Map(entities.map((e) => [e.id, rule.value(e, ctx)]));
+  const sign = rule.largestFirst !== !!reverse ? -1 : 1;
+  return [...entities].sort((a, b) => {
+    const x = values.get(a.id);
+    const y = values.get(b.id);
+    if (x === null || y === null) return x === y ? byName(a, b) : x === null ? 1 : -1;
+    return sign * (x - y) || byName(a, b);
+  });
+}
+
 // ---- Names the catalog missed ---------------------------------------------------
 
 // Capitalised words that are not names in chat logs. Deliberately short: the

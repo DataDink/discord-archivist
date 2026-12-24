@@ -607,12 +607,70 @@ details.notes textarea {
    whatever opened whenever the entry clicked is the top one on screen. */
 .catalog-scroll {
   overflow-anchor: none;
+  /* An entry reached with the keyboard stays clear of the pinned category header. */
+  scroll-padding-top: 44px;
+}
+.catalog-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.catalog-tools .catalog-filter {
+  flex: 1 1 150px;
+  width: auto;
+  min-width: 0;
+}
+.catalog-sort {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.catalog-sort select {
+  width: auto;
+}
+.catalog-sort .btn {
+  padding: 7px 10px;
+  font-size: 13px;
+  white-space: nowrap;
 }
 .catalog-list {
-  margin-top: 4px;
+  margin-top: 2px;
 }
-.catalog-list .section-title:first-child {
-  margin-top: 16px;
+/* A category header folds its category, and stays pinned to the top of the
+   list while its entries scroll by. The pinned position is measured from
+   inside the list's top padding (14px, see .scroll), so it is pulled up by
+   that much to sit flush; otherwise entries show through the gap above it. */
+.catalog-group > .group-head {
+  position: sticky;
+  top: -14px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 14px 2px 8px;
+  border: 0;
+  background: var(--bg);
+  text-align: left;
+  cursor: pointer;
+}
+.catalog-group > .group-head:hover {
+  color: var(--text-strong);
+}
+.catalog-group > .group-head:focus-visible {
+  outline-offset: -2px;
+}
+.group-head .chev {
+  flex: none;
+  transition: transform 0.15s ease;
+}
+.catalog-group:not(.collapsed) > .group-head .chev {
+  transform: rotate(90deg);
+}
+.catalog-group.collapsed > .group-head {
+  padding-bottom: 2px;
 }
 .entities {
   list-style: none;

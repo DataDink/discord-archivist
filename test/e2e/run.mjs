@@ -335,8 +335,9 @@ try {
   // Expanding or collapsing an entry must leave the list where it was scrolled
   // to. This uses real mouse clicks on purpose: the list jumped when the row
   // that was clicked held the focus, which a scripted click() does not give it.
-  // The row is put at the very top of what is visible, where the browser's own
-  // scroll adjustment would otherwise move the list as the entry opens.
+  // The row is put at the very top of what is visible (just under its pinned
+  // category header), where the browser's own scroll adjustment would
+  // otherwise move the list as the entry opens.
   const catalogScroll = () => panelFrame().evaluate(() => Math.round(document.querySelector('.view:not([hidden]) .scroll').scrollTop));
   const firstRowExpanded = () => panelFrame().evaluate(() => document.querySelector('.view:not([hidden]) .entity-row').getAttribute('aria-expanded'));
   await panelFrame().evaluate(() => {
@@ -344,7 +345,7 @@ try {
     // Make the tab short enough that this small list has to scroll.
     scroller.style.flex = 'none';
     scroller.style.height = '160px';
-    scroller.scrollTop += scroller.querySelector('.entity-row').getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    scroller.scrollTop += scroller.querySelector('.entity-row').getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.querySelector('.group-head').offsetHeight;
   });
   const scrolledTo = await catalogScroll();
   // Click where the row is, without the automatic scroll-into-view that element.click() does first.
@@ -368,6 +369,55 @@ try {
   });
   check(scrolledTo > 0 && afterExpand === scrolledTo && afterCollapse === scrolledTo, 'expanding and collapsing an entry leaves the list where it was scrolled to', { scrolledTo, afterExpand, afterCollapse });
   check(focusKept, 'and the keyboard focus stays on that entry');
+
+  // ------------------------------------------------------------------------
+  step('Catalog: each category can be put in a different order, and folded away');
+  const namesIn = (kind) => panelFrame().evaluate((k) => [...document.querySelectorAll(`.catalog-group[data-kind="${k}"] .entity-name`)].map((n) => n.firstChild.textContent), kind);
+  const sortBy = (id) =>
+    panelFrame().evaluate((value) => {
+      const select = document.querySelector('select[aria-label="Sort by"]');
+      select.value = value;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }, id);
+  const directionLabel = () => panelFrame().evaluate(() => document.querySelector('.catalog-sort button').textContent);
+  const stored = (keys) => panelFrame().evaluate((k) => chrome.storage.local.get(k), keys);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const group = (kind) =>
+    panelFrame().evaluate((k) => {
+      const el = document.querySelector(`.catalog-group[data-kind="${k}"]`);
+      const head = el?.querySelector('.group-head');
+      return el ? { collapsed: el.classList.contains('collapsed'), rows: el.querySelectorAll('.entity-row').length, head: head.textContent, expanded: head.getAttribute('aria-expanded') } : null;
+    }, kind);
+
+  const byMentions = await namesIn('npc');
+  check(byMentions.length === 3 && (await directionLabel()) === 'Most first', 'the catalog starts with the most mentioned first', byMentions);
+  await sortBy('name');
+  check(same(await namesIn('npc'), ['The Baron', 'The Hermit', 'Rikka']) && same(await namesIn('player'), ['Alice', 'Bob', 'Carol']) && (await directionLabel()) === 'A to Z', 'by name, each category is in alphabetical order (a leading "The" is not counted)', await namesIn('npc'));
+  await clickByText('.catalog-sort button', 'A to Z');
+  check(same(await namesIn('npc'), ['Rikka', 'The Hermit', 'The Baron']) && same(await namesIn('player'), ['Carol', 'Bob', 'Alice']) && (await directionLabel()) === 'Z to A', 'the order can be reversed', await namesIn('npc'));
+  await sortBy('recent');
+  const whenLabels = await panelFrame().evaluate(() => [...document.querySelectorAll('.catalog-group[data-kind="npc"] .entity-count')].map((n) => `${n.title}: ${n.textContent}`));
+  check((await directionLabel()) === 'Newest first' && whenLabels.length > 0 && whenLabels.every((t) => /^Latest mention: .*\d{4}/.test(t)), 'by latest mention, each entry shows that date; a new order starts in its usual direction', whenLabels);
+  check(same(await stored(['catalogSort', 'catalogReverse']), { catalogReverse: false, catalogSort: 'recent' }), 'the chosen order is remembered', await stored(['catalogSort', 'catalogReverse']));
+  await shot('05e-catalog-sorted');
+  await sortBy('mentions');
+  check(same(await namesIn('npc'), byMentions), 'and back to most mentioned first');
+
+  await clickByText('.group-head', 'Non-player characters');
+  let npcs = await group('npc');
+  check(npcs.collapsed && npcs.rows === 0 && npcs.expanded === 'false' && npcs.head === 'Non-player characters (3)' && (await group('player')).rows === 3, 'a category folds away, leaving its header and count; the others stay as they were', npcs);
+  check(same((await stored(['catalogCollapsed'])).catalogCollapsed, ['npc']), 'which categories are folded is remembered');
+  await shot('05f-catalog-folded');
+  await setValue('input[aria-label="Filter the catalog"]', 'hermit');
+  npcs = await group('npc');
+  check(npcs && !npcs.collapsed && same(await namesIn('npc'), ['The Hermit']) && npcs.head === 'Non-player characters (1)', 'filtering shows matches even in a folded category', npcs);
+  await setValue('input[aria-label="Filter the catalog"]', '');
+  check((await group('npc')).collapsed, 'and clearing the filter folds it away again');
+  await clickByText('.group-head', 'Non-player characters');
+  npcs = await group('npc');
+  check(!npcs.collapsed && npcs.rows === 3 && npcs.expanded === 'true' && same((await stored(['catalogCollapsed'])).catalogCollapsed, []), 'the category opens again', npcs);
+
+  step('Catalog: an entry can be corrected by hand');
 
   await clickByText('.entity.open button', 'Edit');
   await setValue('.entity-form textarea[aria-label="Summary"]', 'Baron Aldric Vey, lord of Blackwater Keep. Corrected by the GM.');

@@ -15,6 +15,9 @@ export const SETTING_DEFAULTS = {
   autoCheck: true,
   paused: false,
   activeCampaignId: null,
+  catalogSort: 'mentions', // how the Catalog tab orders each category: an id from SORTS
+  catalogReverse: false,
+  catalogCollapsed: [], // kinds whose category is folded away in the Catalog tab
 };
 
 export const state = {
