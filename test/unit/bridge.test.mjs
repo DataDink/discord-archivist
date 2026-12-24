@@ -76,7 +76,13 @@ async function runHost(incoming, { mode = 'ok', claudeCommand, closeAfterMs, bar
 test('archive lookup server speaks MCP and runs the real search', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'da-mcp-test-'));
   const file = path.join(dir, 'archive.json');
-  fs.writeFileSync(file, JSON.stringify({ campaign: { name: 'Test', notes: '' }, entries: sampleEntries() }));
+  const entries = sampleEntries();
+  const { channel, messages } = entries[0];
+  const baron = messages[1];
+  // A later message that links back to the Baron's.
+  const noted = '2024-06-04T20:00:00.000Z';
+  messages.push(slimMessage({ id: idAt(noted, 9), type: 0, timestamp: noted, author: { id: 'u0', username: 'alice', global_name: 'Alice' }, content: `Note for the archivist: it began at https://discord.com/channels/${channel.guildId}/${channel.id}/${baron.id}` }, channel.id));
+  fs.writeFileSync(file, JSON.stringify({ campaign: { name: 'Test', notes: '' }, entries }));
   const child = spawn(process.execPath, [path.join(bridgeDir, 'archive-mcp.mjs'), file], { stdio: ['pipe', 'pipe', 'inherit'] });
   let out = '';
   child.stdout.on('data', (c) => (out += c));
@@ -87,12 +93,13 @@ test('archive lookup server speaks MCP and runs the real search', async () => {
   say({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'search_messages', arguments: { query: 'baron' } } });
   say({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'read_messages', arguments: {} } });
   say({ jsonrpc: '2.0', id: 5, method: 'resources/list' });
+  say({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'search_messages', arguments: { query: 'archivist', context: 0 } } });
   child.stdin.end();
   await new Promise((resolve) => child.on('close', resolve));
   fs.rmSync(dir, { recursive: true, force: true });
 
   const replies = new Map(out.trim().split('\n').map((l) => JSON.parse(l)).map((m) => [m.id, m]));
-  assert.equal(replies.size, 5, 'one reply per request, none for the notification');
+  assert.equal(replies.size, 6, 'one reply per request, none for the notification');
   assert.equal(replies.get(1).result.protocolVersion, '2025-06-18');
   assert.deepEqual(replies.get(2).result.tools.map((t) => t.name), ['search_messages', 'read_messages']);
   assert.ok(replies.get(2).result.tools.every((t) => t.inputSchema?.type === 'object'));
@@ -100,6 +107,10 @@ test('archive lookup server speaks MCP and runs the real search', async () => {
   assert.equal(replies.get(3).result.isError, false);
   assert.equal(replies.get(4).result.isError, true, 'invalid input is reported, not run');
   assert.equal(replies.get(5).error.code, -32601);
+  // A link to another message comes back as a pointer to where that message is, not as an address.
+  const withLink = replies.get(6).result.content[0].text;
+  assert.ok(withLink.includes(`it began at [link to #session-logs ${dayKey(baron.ts)} ${timeKey(baron.ts)}, Bob: "The Baron greets us coldly and demands the amulet."]`), withLink);
+  assert.ok(!withLink.includes('discord.com/channels'));
 });
 
 test('bridge reports Claude Code status without leaking account details', async () => {

@@ -287,6 +287,17 @@ try {
   const run1 = fakeRuns()[0];
   check(fakeRuns().length === 1 && run1.system.includes('Bob: The Baron greets us coldly and demands the amulet.') && run1.system.includes('===== #lore (Test Server) ====='), 'Claude Code received the campaign transcript');
   check(run1.prompt.startsWith(subQuestion) && /\(Sent .+\)/.test(run1.prompt), 'and the question as typed', run1.prompt);
+  // One archived message holds a link to an earlier one. Claude cannot open an address, so it is given the place instead.
+  const linked = server.data.messages[CH_LOGS][1];
+  const linkedAddress = `https://discord.com/channels/${GUILD}/${CH_LOGS}/${linked.id}`;
+  const pointer = `[link to #session-logs ${dayKey(Date.parse(linked.timestamp))} ${timeKey(Date.parse(linked.timestamp))}, Bob: "The Baron greets us coldly and demands the amulet."]`;
+  const noteAt = run1.system.indexOf('Note for the archivist');
+  check(run1.system.includes(`Alice: Note for the archivist: the background to all this is at ${pointer}`) && !run1.system.includes('discord.com/channels'), 'a link to an earlier message reaches Claude as a pointer to that message: channel, date, time, author and how it starts', run1.system.slice(noteAt, noteAt + 260));
+  // Another message, a week on, is a reply to one from the first session.
+  const [, , , warned] = server.data.messages[CH_LOGS];
+  const replied = server.data.messages[CH_LOGS][46];
+  const replyLine = `${timeKey(Date.parse(replied.timestamp))} Bob (replying to Alice on ${dayKey(Date.parse(warned.timestamp))} ${timeKey(Date.parse(warned.timestamp))}: "The hermit warned us about the cursed amulet last week."): For the archivist: this is the warning we keep coming back to.`;
+  check(run1.system.includes(replyLine), 'a reply to an older message tells Claude which message it answers', run1.system.slice(run1.system.indexOf('For the archivist') - 140, run1.system.indexOf('For the archivist') + 70));
   check(argAfter(run1, '--tools') === '' && run1.args.includes('--no-session-persistence') && !run1.args.includes('--allowedTools') && run1.cwdEntries.length === 0, 'Claude Code ran with no tools, no saved session, in an empty folder');
   check(posts().length === 0, 'nothing was sent with an API key');
   const subChip = await panelFrame().evaluate(() => {
@@ -441,7 +452,7 @@ try {
   step('Ask through the subscription: large-archive mode uses the local lookup tools');
   await panelFrame().evaluate(() => chrome.storage.local.set({ readMode: 'search' }));
   await sleep(500);
-  await askInPanel('Where is the amulet now?');
+  await askInPanel(`Where is the amulet now? Start from ${linkedAddress}`);
   await waitFor(async () => (await answerCount()) === 2, { what: 'the searched answer from Claude Code' });
   const searched = await lastAnswer();
   check(/Let me check the archive\./.test(searched) && /After searching \(search_messages, read_messages\)/.test(searched) && /amulet/.test(searched), 'Claude Code reached the archive lookups and answered from a real search result', searched);
@@ -451,6 +462,9 @@ try {
   check(argAfter(run2, '--allowedTools') === 'mcp__archive__search_messages,mcp__archive__read_messages' && argAfter(run2, '--tools') === '', 'only the two archive lookups are allowed');
   check(!run2.system.includes('Bob: The Baron greets') && /Activity calendar/.test(run2.system), 'the transcript itself is not sent in this mode');
   check(run2.prompt.includes('Earlier in this conversation') && run2.prompt.includes(subQuestion) && run2.prompt.includes('demanded the amulet'), 'the earlier exchange is passed along');
+  check(run2.prompt.includes(`Where is the amulet now? Start from ${pointer}`) && !run2.prompt.includes('discord.com/channels'), 'a link pasted into the question is explained to Claude the same way', run2.prompt.slice(-400));
+  check(/To follow a link pointer, or a reply to an older message, call read_messages/.test(run2.system) && /About links and replies:/.test(run2.system), 'and Claude is told how to follow such a pointer with the lookup tools');
+  check(await panelFrame().evaluate((address) => [...document.querySelectorAll('.turn.user .bubble')].pop().textContent.endsWith(address), linkedAddress), 'while the panel still shows the question as it was typed');
   await panelFrame().evaluate(() => chrome.storage.local.set({ readMode: 'auto' }));
 
   // ------------------------------------------------------------------------
@@ -538,6 +552,7 @@ try {
   check(systemText.includes(expectedOpening), 'transcript format: day header, local times, authors, replies', systemText.slice(logsStart, logsStart + 420));
   check(systemText.includes(`${at(4)} DiceBot: \n  [embed] Stealth check - 1d20 + 3 = 17`), 'bot embeds are included', systemText.slice(systemText.indexOf('DiceBot') - 10, systemText.indexOf('DiceBot') + 120));
   check(systemText.includes('Hey @Bob, your turn.') && !systemText.includes('joined'), 'mentions are resolved to names');
+  check(systemText.includes(`the background to all this is at ${pointer}`) && !systemText.includes('discord.com/channels'), 'links to earlier messages are pointers here too', systemText.slice(systemText.indexOf('Note for the archivist'), systemText.indexOf('Note for the archivist') + 260));
   check(first.body.system[first.body.system.length - 1].cache_control?.type === 'ephemeral' && first.body.cache_control?.type === 'ephemeral', 'the archive part of the prompt is marked for caching');
   check(first.body.messages.length === 1 && first.body.messages[0].content[0].text === question, 'the question is sent as typed');
 
@@ -565,7 +580,7 @@ try {
   });
   await shot('07-settings');
   await clickByText('.tab', 'Ask');
-  const followUp = 'And where is the amulet now?';
+  const followUp = `And where is the amulet now? See ${linkedAddress}`;
   await panelFrame().type('.composer textarea', followUp);
   await panelFrame().focus('.composer textarea');
   await page.keyboard.press('Enter');
@@ -575,6 +590,7 @@ try {
   check(lookupRequest.body.tools?.length === 2 && lookupRequest.body.tools.every((t) => t.eager_input_streaming === true), 'both lookup tools are offered');
   check(!lookupRequest.body.system.map((b) => b.text).join('\n').includes('Bob: The Baron greets') && /Activity calendar/.test(lookupRequest.body.system[1].text), 'search mode sends a calendar, not the whole transcript');
   check(lookupRequest.body.messages.length === 3 && lookupRequest.body.messages[0].content[0].text === question && typeof lookupRequest.body.messages[1].content === 'string' && lookupRequest.body.messages[1].content.includes('Baron'), 'the earlier exchange is sent as conversation history');
+  check(lookupRequest.body.messages[2].content[0].text === `And where is the amulet now? See ${pointer}`, 'a link in the question is sent as a pointer into the archive', lookupRequest.body.messages[2].content[0].text);
   const assistantTurn = answerRequest.body.messages[answerRequest.body.messages.length - 2];
   const toolTurn = answerRequest.body.messages[answerRequest.body.messages.length - 1];
   check(assistantTurn.role === 'assistant' && assistantTurn.content.some((b) => b.type === 'thinking' && b.signature === 'sig-abc123') && assistantTurn.content.some((b) => b.type === 'tool_use' && b.input.query === 'amulet'), "Claude's thinking and tool call are passed back unchanged within the turn");

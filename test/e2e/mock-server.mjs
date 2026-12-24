@@ -73,6 +73,14 @@ function makeMessages(channelId, count, startIso) {
       message.thread = { id: '910000000000000001', name: 'Loot split' };
     }
     if (i === 6) message.type = 7; // a "joined the server" notice, which should not be archived
+    // A week later, someone replies to a message from the first session.
+    if (i === 46) {
+      message.type = 19;
+      message.message_reference = { message_id: messages[3].id };
+      message.content = 'For the archivist: this is the warning we keep coming back to.';
+    }
+    // A note that points back at an earlier message, with the address "Copy Message Link" gives.
+    if (i === 9) message.content = `Note for the archivist: the background to all this is at https://discord.com/channels/${GUILD}/${channelId}/${messages[1].id}`;
     messages.push(message);
   }
   return messages;

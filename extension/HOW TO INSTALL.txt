@@ -56,6 +56,12 @@ GOOD TO KNOW
   "Sign in again" on that note, or in the Archivist's Settings. A Claude page
   opens in a new tab; approve it and come back to Discord.
 
+- Want to point the Archivist at something said earlier? Reply to that
+  message in Discord with a note. Or right-click the message, choose "Copy
+  Message Link", and paste the link into a note in an archived channel or
+  into your question. It can read the message a reply or a link points to,
+  as long as that message is in the same campaign's archive.
+
 - Someone in your group already scanned the channels? Ask them for a backup
   file (Settings > Back up) and use Settings > Restore from backup. You skip
   the slow first scan entirely.

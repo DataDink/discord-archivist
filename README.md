@@ -66,9 +66,14 @@ Choose **Use an Anthropic API key instead** on the connect screen (or in Setting
 - **Add a channel**: go to the channel in Discord, open **Library**, click **Add to archive**, and pick or name a campaign. Threads and forum posts are added the same way (open the thread first). Threads found inside an archived channel are listed under it with an **Add** button.
 - **Campaigns** group channels. The Archivist reads one campaign at a time; switch with the picker in the header. Each campaign has a **Notes** box for things the logs don't say (who plays whom, the setting).
 - **Ask**: answers cite their sources as chips like `#session-logs 2024-03-12 19:42`; clicking one jumps Discord to that message.
+- **Pointing at an earlier message**: there are two ways, and the Archivist follows both.
+  - **A link**: when a message holds a link to another Discord message (right-click a message, **Copy Message Link**), the Archivist is shown where the link points: the channel, the date and time, who wrote the message and how it starts. It can then read that part of the logs. Links in the **Notes** box and in a question you type are treated the same way.
+  - **A reply**: when a message is a reply to an older one, the Archivist is shown which message it answers: the time for one from earlier the same day, and the date, time and opening words for one from another day. A reply within a quarter of an hour only names who it answers, as before.
+
+  So you can leave the Archivist a note in a channel, such as "Archivist: this is the background to the amulet", either as a reply to the message you mean or with a link to it. See "Known limits" for what is not followed.
 - **Catalog**: the campaign's players, characters, NPCs, places, factions, items and open plot threads, with the names each goes by and how they connect. See below.
 - **Back up / Restore** (Settings) moves an archive between people, so only one person in the group has to do the slow scan.
-- **Export** (per campaign) writes one plain-text transcript.
+- **Export** (per campaign) writes one plain-text transcript. Links to other messages, and replies to older ones, appear in it the way the Archivist sees them: as the place they point to.
 
 ## The catalog
 
@@ -114,11 +119,11 @@ extension/                 the extension (this folder is what gets loaded and zi
   manifest.json
   background.js            service worker: wiring, message router
   src/bg/                  db.js (IndexedDB) · discord.js (paced fetcher) · sync.js (scan engine) · library.js (campaign/channel operations)
-  src/shared/              snowflake.js · messages.js · transcript.js · search.js · catalog.js   (pure logic, unit-tested)
+  src/shared/              snowflake.js · messages.js · links.js · transcript.js · search.js · catalog.js   (pure logic, unit-tested)
   content/content.js       runs in the Discord tab: launcher, panel host, same-origin fetch helper
   panel/                   the Archivist UI (an extension page shown in an iframe)
     app.js store.js rpc.js view-ask.js view-library.js view-settings.js
-    archive.js             in-memory campaign, lookup tools, citation resolution
+    archive.js             in-memory campaign, lookup tools, where links between messages lead, citation resolution
     catalog.js view-catalog.js   building, storing and browsing the campaign catalog
     claude-code.js         answering through the subscription (talks to the bridge)
     claude.js              answering with an API key (official SDK); shared prompt
@@ -157,6 +162,8 @@ The end-to-end test needs a Chrome that can load unpacked extensions from the co
 - Edits and deletions made after a message was archived aren't picked up (use **Rescan** on a channel if that matters).
 - A forum channel can't be added as a whole; add its posts individually.
 - Images and attachments aren't downloaded; only their file names are kept.
+- A link to a Discord message is followed only when that message is in a channel archived in the same campaign. Otherwise the Archivist is told the link leads outside the archive, with the time the message was posted, and says so. The same goes for a reply to a message the archive doesn't hold (deleted before the scan, for instance). This is worked out from the local archive; no extra request goes to Discord.
+- Web links are not opened. The Archivist sees the preview Discord showed for a page (its title and description), if there was one, and nothing else of the page.
 - Server nicknames aren't fetched (it would cost extra requests); authors appear under their display names. Use the campaign notes to say who plays whom.
 - Search is keyword-based, not semantic.
 - The catalog is only as good as the logs and the model reading them. Mention counts come from matching names in the text, so a very common word used as an alias will overcount.

@@ -1,6 +1,7 @@
 // The in-memory view of one campaign's archive, as the Archivist sees it:
 // loading messages from local storage, rendering them as text for Claude,
-// local search, the two lookup tools, and resolving citations to Discord links.
+// local search, the two lookup tools, working out where links between
+// messages lead, and resolving citations to Discord links.
 
 import { rpc } from './rpc.js';
 import { buildIndex, searchIndex } from '../src/shared/search.js';
@@ -9,6 +10,7 @@ import {
   dayHeader,
   dayKey,
   estimateTokens,
+  explainLinks,
   parseLocal,
   parseLocalDateTime,
   renderActivity,
@@ -78,18 +80,41 @@ export async function loadArchive(campaign, channels, onProgress) {
  * @param {Array<object>} entries         [{ channel, label, messages }]
  */
 export function buildArchive(campaign, entries) {
-  const authors = new Map();
-  for (const entry of entries) for (const m of entry.messages) authors.set(m.id, m.author);
+  const byId = new Map(); // message id -> message
+  const entryOf = new Map(); // channel id -> entry
   const channelNames = {};
-  for (const entry of entries) channelNames[entry.channel.id] = entry.channel.name;
+  for (const entry of entries) {
+    entryOf.set(entry.channel.id, entry);
+    channelNames[entry.channel.id] = entry.channel.name;
+    for (const m of entry.messages) byId.set(m.id, m);
+  }
 
   return {
     campaign,
     entries,
-    renderContext: { authorOf: (id) => authors.get(id), channelNames },
+    renderContext: {
+      authorOf: (id) => byId.get(id)?.author,
+      messageOf: (id) => byId.get(id),
+      channelNames,
+      // Where a link to a Discord message or channel leads, if that is in this archive.
+      linked: (channelId, messageId) => {
+        const message = messageId ? byId.get(messageId) : null;
+        // The message's own channel is the one to name, whatever the link said.
+        const entry = entryOf.get(message ? message.channelId : channelId);
+        return entry ? { label: entry.label || `#${entry.channel.name}`, message: message || null } : {};
+      },
+    },
     totalMessages: entries.reduce((sum, e) => sum + e.messages.length, 0),
     cache: {},
   };
+}
+
+/**
+ * Text written outside the archive (a question, the campaign notes) with any
+ * links to Discord messages replaced by pointers to where they are in it.
+ */
+export function explainLinksIn(archive, text) {
+  return explainLinks(text, archive.renderContext);
 }
 
 let loaded = null; // the most recently loaded campaign archive
@@ -222,7 +247,7 @@ export const TOOLS = [
   {
     name: 'read_messages',
     description:
-      'Read a continuous stretch of one channel in chronological order, exactly as it was written. With no date options it returns the most recent messages. Use "around" to see what happened near a moment (for example around a search hit), "from" to read forward from a date, or "to" to read the messages leading up to a date. To read a whole session, call it with "from" set to that day and call again with a later "from" if the result says more messages follow.',
+      'Read a continuous stretch of one channel in chronological order, exactly as it was written. With no date options it returns the most recent messages. Use "around" to see what happened near a moment (for example around a search hit, or at the place a link or a reply points to), "from" to read forward from a date, or "to" to read the messages leading up to a date. To read a whole session, call it with "from" set to that day and call again with a later "from" if the result says more messages follow.',
     eager_input_streaming: true,
     input_schema: {
       type: 'object',

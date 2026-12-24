@@ -1,7 +1,7 @@
 {
   "name": "discord-archivist-dev",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.6.0",
   "type": "module",
   "description": "Developer tooling for the Discord Archivist Chrome extension. The extension itself lives in ./extension and needs none of this to run.",
   "scripts": {

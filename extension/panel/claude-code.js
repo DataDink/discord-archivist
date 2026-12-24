@@ -8,7 +8,7 @@
 // sign-in has expired, the helper starts Claude Code's own sign-in and the
 // extension only opens the page it names.
 
-import { describeToolCall } from './archive.js';
+import { describeToolCall, explainLinksIn } from './archive.js';
 import { buildSystem, historyPairs, sentStamp } from './claude.js';
 
 const HOST_NAME = 'com.discord_archivist.bridge';
@@ -97,17 +97,19 @@ export function bridgeStatus() {
   });
 }
 
-function buildPrompt(turns, question, at) {
+function buildPrompt(archive, turns, question, at) {
+  // A link to a Discord message in a question is shown to Claude as the place it points at.
+  const shown = (text) => explainLinksIn(archive, text);
   const parts = [];
   const pairs = historyPairs(turns);
   if (pairs.length) {
     parts.push('Earlier in this conversation:');
     for (const [user, assistant] of pairs) {
-      parts.push(`<user sent="${sentStamp(user.at)}">\n${user.text}\n</user>\n<archivist>\n${assistant.text}\n</archivist>`);
+      parts.push(`<user sent="${sentStamp(user.at)}">\n${shown(user.text)}\n</user>\n<archivist>\n${assistant.text}\n</archivist>`);
     }
     parts.push('The new question:');
   }
-  parts.push(`${question}\n\n(Sent ${sentStamp(at)}.)`);
+  parts.push(`${shown(question)}\n\n(Sent ${sentStamp(at)}.)`);
   return parts.join('\n\n');
 }
 
@@ -214,7 +216,7 @@ async function askOnce({ model, archive, mode, turns, question, at, signal, onTe
     model: model || null,
     campaign: { name: archive.campaign.name, notes: '' },
     system: buildSystem(archive, mode).map((block) => block.text).join('\n\n'),
-    prompt: buildPrompt(turns, question, at),
+    prompt: buildPrompt(archive, turns, question, at),
   };
   return { ...(await runBridge({ request, pieces, signal, onText, onStatus })), mode };
 }

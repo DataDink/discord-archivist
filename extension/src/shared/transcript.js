@@ -8,6 +8,22 @@
 //   19:45 Bob (replying to Alice): I check for traps.
 //
 // All dates and times are in the reader's local timezone.
+//
+// A link to another Discord message can't be opened by whoever reads this
+// text, so it is shown as a pointer to where that message is in the archive:
+//
+//   20:10 Carol: Context for this is here [link to #session-logs 2024-03-12 19:42, Bob: "The Baron greets us coldly."]
+//
+// A reply is the other way people point at something said earlier. A reply to
+// a recent message only names its author, as above; a reply to an older one
+// says which message it answers:
+//
+//   21:30 Carol (replying to Bob at 19:45): Found one after all.
+//   20:10 Carol (replying to Bob on 2024-03-12 19:42: "The Baron greets us coldly."): This is where it began.
+
+import { replaceDiscordLinks } from './links.js';
+import { messagePlainText } from './messages.js';
+import { snowflakeToMs } from './snowflake.js';
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
@@ -77,7 +93,8 @@ export function uniqueChannelLabels(channels) {
   return labels;
 }
 
-function finishText(text, ctx) {
+/** Discord's own markup for channels, timestamps and people, as plain words. */
+function finishMarkup(text, ctx) {
   if (!text || !text.includes('<')) return text || '';
   return text
     .replace(/<#(\d+)>/g, (whole, id) => (ctx?.channelNames?.[id] ? `#${ctx.channelNames[id]}` : '#channel'))
@@ -88,23 +105,89 @@ function finishText(text, ctx) {
     .replace(/<@!?\d+>/g, '@someone');
 }
 
+const SNIPPET_CHARS = 140;
+
+/** How a linked message starts, on one line, so the reader can tell it is the right one. */
+function snippet(message, ctx) {
+  // A link inside the linked message is not followed any further.
+  const text = finishMarkup(replaceDiscordLinks(messagePlainText(message), () => '(a link)'), ctx).replace(/\s+/g, ' ').trim();
+  if (text.length <= SNIPPET_CHARS) return text;
+  const cut = text.slice(0, SNIPPET_CHARS);
+  const space = cut.lastIndexOf(' ');
+  return `${(space > SNIPPET_CHARS * 0.6 ? cut.slice(0, space) : cut).replace(/[\s.,;:!?-]+$/, '')}...`;
+}
+
+/**
+ * What a link to a Discord message or channel points at, in words, with the
+ * channel label, date and time written the way the transcript writes them so
+ * the place can be found there.
+ * @param {{ channelId: string, messageId: string|null }} target
+ * @param {object} ctx  needs ctx.linked(channelId, messageId) -> { label?: string, message?: object }
+ */
+export function linkPointer(target, ctx) {
+  const { label, message } = ctx.linked(target.channelId, target.messageId) || {};
+  const when = (ts) => `${dayKey(ts)} ${timeKey(ts)}`;
+  if (message) return `[link to ${label} ${when(message.ts)}, ${message.author}: "${snippet(message, ctx)}"]`;
+  // Not a message the archive holds. Its id still says when it was posted.
+  const posted = target.messageId ? snowflakeToMs(target.messageId) : null;
+  if (label) {
+    if (!target.messageId) return `[link to ${label}]`;
+    return `[link to ${label}${posted == null ? '' : ` ${when(posted)}`}, a message that is not in the archive]`;
+  }
+  if (!target.messageId) return '[link to a Discord channel that is not in this archive]';
+  return `[link to a Discord message${posted == null ? '' : ` from ${when(posted)}`} in a channel that is not in this archive]`;
+}
+
+/**
+ * Replace links to Discord messages and channels with pointers into the
+ * archive. Used for archived messages, and for anything else Claude is shown
+ * that may hold such a link (the question, the campaign notes). Without a way
+ * to look links up (ctx.linked), the text is returned as it is.
+ */
+export function explainLinks(text, ctx) {
+  if (!ctx?.linked) return text || '';
+  return replaceDiscordLinks(text, (target) => linkPointer(target, ctx));
+}
+
+function finishText(text, ctx) {
+  return finishMarkup(explainLinks(text, ctx), ctx);
+}
+
+// A reply this soon after the message it answers is part of the same exchange.
+const NEAR_REPLY_MS = 15 * 60 * 1000;
+
+/**
+ * The part of a reply's heading that says what it answers. Replies stay in
+ * one channel, so a time (and a date, for another day) is enough to find the
+ * message; for another day's message, how it starts is quoted too.
+ */
+function replyNote(m, ctx) {
+  const target = ctx?.messageOf?.(m.replyTo);
+  const to = target ? target.author : ctx?.authorOf?.(m.replyTo);
+  // A message the archive doesn't hold: its id still says when it was posted.
+  const then = target ? target.ts : ctx?.messageOf ? snowflakeToMs(m.replyTo) : null;
+  if (then == null || m.ts - then <= NEAR_REPLY_MS) return to ? ` (replying to ${to})` : ' (reply)';
+  const sameDay = dayKey(then) === dayKey(m.ts);
+  const when = sameDay ? timeKey(then) : `${dayKey(then)} ${timeKey(then)}`;
+  if (!target) return ` (replying to a message ${sameDay ? 'at' : 'from'} ${when} that is not in the archive)`;
+  return sameDay ? ` (replying to ${to} at ${when})` : ` (replying to ${to} on ${when}: "${snippet(target, ctx)}")`;
+}
+
 function indentContinuation(text) {
   return text.includes('\n') ? text.replace(/\r?\n/g, '\n  ') : text;
 }
 
 /**
  * @param {object} m    stored message record
- * @param {object} [ctx] { authorOf(messageId) -> name | undefined, channelNames: {id: name} }
+ * @param {object} [ctx] { authorOf(messageId) -> name | undefined, channelNames: {id: name},
+ *                         messageOf(messageId) -> message | undefined, linked(channelId, messageId) }
  */
 export function renderMessage(m, ctx) {
   const time = timeKey(m.ts);
   if (m.system) return `${time} * ${m.author} ${m.system}`;
 
   let head = `${time} ${m.author}`;
-  if (m.replyTo) {
-    const to = ctx?.authorOf?.(m.replyTo);
-    head += to ? ` (replying to ${to})` : ' (reply)';
-  }
+  if (m.replyTo) head += replyNote(m, ctx);
 
   let out = `${head}: ${indentContinuation(finishText(m.text, ctx))}`;
   if (m.attachments?.length) out += `${m.text ? ' ' : ''}[file: ${m.attachments.join(', ')}]`;
