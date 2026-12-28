@@ -816,6 +816,9 @@ details.own-notes {
 .card .entity-form {
   padding: 0;
 }
+.entity-form .form-note {
+  margin: 0;
+}
 
 /* ---- Ask ---------------------------------------------------------------- */
 

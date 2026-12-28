@@ -5,7 +5,7 @@ import { add, clear, formatCount, formatDate, formatTokens, h, icon } from './do
 import { tellHost } from './rpc.js';
 import { activeCampaign, changed, claudeReady, saveSettings, setTab, state } from './store.js';
 import { ensureArchive, readyChannels } from './archive.js';
-import { buildCatalog, cachedCatalog, loadCatalog, mentionsFor, planBuild, planReview, reviewCatalog, saveCatalog } from './catalog.js';
+import { buildCatalog, cachedCatalog, indexFor, loadCatalog, mentionsFor, planBuild, planReview, reviewCatalog, saveCatalog } from './catalog.js';
 import { describeError } from './claude.js';
 import { describeBridgeError } from './claude-code.js';
 import { confirmDialog, toast } from './ui.js';
@@ -141,7 +141,7 @@ export function createCatalogView({ askAbout }) {
     const kind = h('select', { 'aria-label': 'Kind' }, KINDS.map((k) => h('option', { value: k.id, selected: (entity?.kind || 'npc') === k.id }, k.one)));
     const aliases = h('input', { class: 'input', type: 'text', value: (entity?.aliases || []).join(', '), placeholder: 'Other names, separated by commas', 'aria-label': 'Other names' });
     const tags = h('input', { class: 'input', type: 'text', value: (entity ? tagsOf(entity) : []).join(', '), placeholder: 'Tags, separated by commas: vampire, queen, ally…', 'aria-label': 'Tags' });
-    const summary = h('textarea', { rows: 3, maxlength: 600, value: entity?.summary || '', placeholder: 'What is known, in a sentence or two', 'aria-label': 'Summary' });
+    const summary = h('textarea', { rows: 3, maxlength: 600, value: entity?.summary || '', placeholder: 'What it is, in one short sentence. Then anything else worth knowing.', 'aria-label': 'Summary' });
     const links = h('textarea', { rows: 2, value: linksToText(entity?.links || []), placeholder: 'Connections, one per line, e.g.  played by: Carol', 'aria-label': 'Connections' });
 
     const close = () => {
@@ -202,6 +202,7 @@ export function createCatalogView({ askAbout }) {
       tags,
       summary,
       links,
+      h('p', { class: 'help form-note' }, 'The Archivist is given the names, the first sentence of the description and the main connections. The rest is for people browsing the catalog.'),
       h(
         'div',
         { class: 'row' },
@@ -481,6 +482,14 @@ export function createCatalogView({ askAbout }) {
 
   // ---- Page -----------------------------------------------------------------------
 
+  /** What the Archivist is given of this catalog, and how much that is. */
+  function indexLine(sent) {
+    const size = `about ${formatTokens(Math.ceil(sent.text.length / 3))} tokens`;
+    const each = 'the first sentence of its description and its main connections';
+    if (!sent.named) return `With every question the Archivist gets an index of this catalog, ${size}: for each entry its names, ${each}.`;
+    return `With every question the Archivist gets an index of this catalog, ${size}: for each of the ${formatCount(sent.described)} most-mentioned entries its names, ${each}, and for the other ${formatCount(sent.named)} the names only.`;
+  }
+
   function costLine(plan) {
     const where = state.settings.backend === 'api' ? 'billed to your API key' : 'of your plan’s usage';
     return `Claude will read ${formatCount(plan.messages)} message${plan.messages === 1 ? '' : 's'} in ${plan.parts} part${plan.parts === 1 ? '' : 's'}: roughly ${formatTokens(plan.tokens)} tokens ${where}.`;
@@ -573,6 +582,7 @@ export function createCatalogView({ askAbout }) {
           h('div', { class: 'campaign-head' }, h('h3', { class: 'grow' }, `${formatCount(record.entities.length)} entr${record.entities.length === 1 ? 'y' : 'ies'}`)),
           h('div', { class: 'campaign-meta' }, unread ? `${formatCount(unread)} new message${unread === 1 ? '' : 's'} not read into the catalog yet.` : `Up to date with the archive. Built ${formatDate(record.builtAt)}.`),
           plan ? h('p', { class: 'help' }, costLine(plan)) : null,
+          record.entities.length ? h('p', { class: 'help index-note' }, indexLine(indexFor(ui.archive, record))) : null,
           gapParts.length ? h('p', { class: 'help' }, `${gapParts.join(', and ')}. “Fill gaps” has Claude look at a few sample messages for each, which costs far less than reading the logs again.`) : null,
           h(
             'div',

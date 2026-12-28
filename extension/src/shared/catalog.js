@@ -4,8 +4,8 @@
 // Claude builds it by reading the archive in portions (see EXTRACTION_SYSTEM).
 // A local check then looks for names that keep coming up in the logs but are
 // not in the catalog, so a recurring figure can't be silently missed. People
-// can correct entries, and the whole catalog is handed to the Archivist with
-// every question.
+// can correct entries, and the Archivist is handed a compact index of it with
+// every question (see catalogIndex).
 //
 // Everything in this file is plain logic with no browser or network use.
 
@@ -180,7 +180,7 @@ For each entry:
 - kind: one of player, character, npc, place, faction, item, thread, other.
 - aliases: every other name, title, nickname, short form or spelling the logs use for the same thing, written exactly as in the logs. These are used for text search, so real variants matter and invented ones hurt. If the logs mostly use a first name or a title, that belongs here.
 - tags: two to six short labels someone might use to describe or look for this entry without remembering its name. Cover what it is (vampire, bugbear, blacksmith, tavern), its role or title (queen, guard captain), the group, family or line it belongs to, where it is found, and its standing with the party (ally, enemy, dead, missing). Lowercase unless a proper name. Do not repeat the kind as a tag (no "npc", "character", "location").
-- summary: one to three short sentences of what the logs establish, starting with what the thing is. Facts only, no speculation. When a portion changes the picture (a death, a betrayal, a discovery), rewrite the summary to reflect where things now stand.
+- summary: one to three short sentences of what the logs establish. Facts only, no speculation. The first sentence says only what the thing is, in a dozen words or fewer and without repeating its name, for example "Half-elf ranger and the party's scout." or "Tavern in the harbour district, run by Mira." The Archivist is shown that sentence alone, as a line in an index, so it has to make sense by itself; the sentences after it are for people browsing the catalog. When a portion changes the picture (a death, a betrayal, a discovery), rewrite the summary to reflect where things now stand.
 - links: connections to other entries, as {"to": "<the other entry's name>", "relation": "<short phrase>"}, for example "played by", "member of", "rules", "owns", "enemy of", "located in", "seeks". Read the relation from this entry to the other one. Link members to their faction or family.
 
 Working out which player plays which character matters most of all: link each character to its player with the relation "played by", and say who the game master is in that player's summary if the logs show it.
@@ -700,46 +700,115 @@ export function findUntagged(entities, mentions, labelOf, limit = 160) {
     });
 }
 
+// ---- The index given to the Archivist ---------------------------------------------
+
+// The Archivist gets an index, not the catalog a person browses: for each entry
+// the names it goes by, what it is in one line, and its main connections.
+// Descriptions, history and detail stay in the logs, where it looks them up.
+export const INDEX_CHARS = 18000; // room for the entries that get a line of their own
+const INDEX_LINE_CHARS = 100; // how long "what it is" may run
+const INDEX_LINKS = 6; // how many other entries one entry's line connects it to
+const INDEX_RELATIONS = 2; // how many ways it may be connected to any one of them
+
+// Words that end in a full stop without ending the sentence, and initials.
+const ABBREVIATION = /(?:^|[^\p{L}\p{N}])(?:mr|mrs|ms|dr|st|sr|jr|vs|lt|sgt|capt|col|gen|prof|rev|fr|mt|ft|e\.g|i\.e|\p{L})$/iu;
+
 /**
- * The catalog as text for the Archivist's instructions: entries by kind, most
- * mentioned first, each with its other names, tags, summary and connections,
- * followed by an index of the tags that several entries share.
- * A very large catalog keeps full entries for the most-mentioned and lists the
- * rest by name, so nothing disappears from view.
+ * What an entry is, in one line: the first sentence of its summary without the
+ * closing full stop, cut at a word if it runs long. An entry with no summary
+ * is described by its tags.
  */
-export function renderCatalog(entities, mentions, maxChars = 60000) {
+export function inBrief(entity, max = INDEX_LINE_CHARS) {
+  const summary = String(entity.summary || '').replace(/\s+/g, ' ').trim();
+  if (!summary) return tagsOf(entity).join(', ');
+  let sentence = summary.replace(/[.!?]+$/, '');
+  const ends = /[.!?]+(?=["'”’)\]]*(?:\s|$))/gu;
+  for (let m = ends.exec(summary); m; m = ends.exec(summary)) {
+    if (m[0] === '.' && ABBREVIATION.test(summary.slice(0, m.index))) continue; // "Dr. Malen", "J. Hale"
+    // Keep a closing quote or bracket that comes after the stop: "the Smith."
+    sentence = summary.slice(0, m.index) + /^["'”’)\]]*/.exec(summary.slice(m.index + m[0].length))[0];
+    break;
+  }
+  if (sentence.length <= max) return sentence;
+  const cut = sentence.slice(0, max + 1);
+  const space = cut.lastIndexOf(' ');
+  return `${cut.slice(0, space > max / 2 ? space : max).replace(/[^\p{L}\p{N}"'”’)\]]+$/u, '')}…`;
+}
+
+/**
+ * The catalog as the Archivist is given it: a compact index.
+ *
+ * Entries are grouped by kind, most mentioned first, one line each:
+ *   - Name (also: other names): what it is | relation Other; relation Other
+ * "What it is" is inBrief(). The connections are the ones to the most-mentioned
+ * entries, at most INDEX_LINKS of them, under the other entry's own name.
+ * Summaries beyond their first sentence, tags and mention counts are left out.
+ *
+ * When the lines would take more than `maxChars`, the most-mentioned entries
+ * keep theirs and the rest are listed by name and other names only, so every
+ * entry can still be recognised and searched for. An index of the tags that
+ * several entries share comes last.
+ *
+ * @param {Array<object>} entities
+ * @param {Map|null} mentions   computeMentions()' result
+ * @param {number} [maxChars]
+ * @returns {{ text: string, described: number, named: number }} how many entries
+ *          got a line, and how many are listed by name only
+ */
+export function catalogIndex(entities, mentions, maxChars = INDEX_CHARS) {
   const countOf = (e) => mentions?.get(e.id)?.count || 0;
+  const byName = new Map();
+  for (const e of entities) {
+    for (const name of [e.name, ...e.aliases]) {
+      const key = normalizeName(name);
+      if (key && !byName.has(key)) byName.set(key, e);
+    }
+  }
+
+  /** An entry's connections, one per other entry, the most-mentioned of those first. */
+  const connections = (e) => {
+    const byTarget = new Map();
+    for (const link of e.links) {
+      const target = byName.get(normalizeName(link.to));
+      if (target === e) continue;
+      const key = target ? target.id : `name:${normalizeName(link.to)}`;
+      let item = byTarget.get(key);
+      if (!item) byTarget.set(key, (item = { to: target ? target.name : link.to, relations: [], weight: target ? countOf(target) : 0, order: byTarget.size }));
+      if (!item.relations.some((r) => r.toLowerCase() === link.relation.toLowerCase())) item.relations.push(link.relation);
+    }
+    return [...byTarget.values()]
+      .sort((a, b) => b.weight - a.weight || a.order - b.order)
+      .slice(0, INDEX_LINKS)
+      .map((item) => `${item.relations.slice(0, INDEX_RELATIONS).join(', ')} ${item.to}`);
+  };
+  const names = (e) => `${e.name}${e.aliases.length ? ` (also: ${e.aliases.join(', ')})` : ''}`;
   const line = (e) => {
-    const stats = mentions?.get(e.id);
-    let text = `- ${e.name}`;
-    if (e.aliases.length) text += ` (also: ${e.aliases.join(', ')})`;
-    if (tagsOf(e).length) text += ` {${tagsOf(e).join(', ')}}`;
-    if (e.summary) text += `: ${e.summary}`;
-    if (e.links.length) text += `${e.summary ? '' : ':'} ${e.links.map((l) => `${l.relation} ${l.to}`).join('; ')}.`;
-    if (stats?.count) text += ` [${stats.count} mention${stats.count === 1 ? '' : 's'}, ${dayKey(stats.first.ts)} to ${dayKey(stats.last.ts)}]`;
-    return text;
+    const what = inBrief(e);
+    const linked = connections(e);
+    return `- ${names(e)}${what ? `: ${what}` : ''}${linked.length ? ` | ${linked.join('; ')}` : ''}`;
   };
 
-  // Decide which entries get a full line.
-  const ranked = [...entities].sort((a, b) => countOf(b) - countOf(a));
-  const full = new Set();
+  // Decide which entries get a line.
+  const byMentions = (a, b) => countOf(b) - countOf(a) || a.name.localeCompare(b.name);
+  const lines = new Map();
   let used = 0;
-  for (const e of ranked) {
-    const cost = line(e).length + 1;
-    if (used + cost > maxChars && full.size) break;
-    used += cost;
-    full.add(e.id);
+  for (const e of [...entities].sort(byMentions)) {
+    const text = line(e);
+    if (used + text.length + 1 > maxChars && lines.size) break;
+    used += text.length + 1;
+    lines.set(e.id, text);
   }
 
   const sections = [];
+  const rest = [];
   for (const kind of KINDS) {
-    const group = entities.filter((e) => e.kind === kind.id && full.has(e.id)).sort((a, b) => countOf(b) - countOf(a) || a.name.localeCompare(b.name));
-    if (group.length) sections.push(`### ${kind.label}\n${group.map(line).join('\n')}`);
+    const group = entities.filter((e) => e.kind === kind.id).sort(byMentions);
+    const described = group.filter((e) => lines.has(e.id));
+    if (described.length) sections.push(`### ${kind.label}\n${described.map((e) => lines.get(e.id)).join('\n')}`);
+    const named = group.filter((e) => !lines.has(e.id));
+    if (named.length) rest.push(`${kind.label}: ${named.map(names).join('; ')}`);
   }
-  const brief = ranked.filter((e) => !full.has(e.id));
-  if (brief.length) {
-    sections.push(`### Also in the catalog (less mentioned; names only, to save space)\n${brief.map((e) => `${e.name}${tagsOf(e).length ? ` {${tagsOf(e).join(', ')}}` : ''}`).join('; ')}`);
-  }
+  if (rest.length) sections.push(`### Also in the catalog (less mentioned; names only)\n${rest.join('\n')}`);
 
   // Tags shared by several entries, as another way in ("who are the vampires?").
   const byTag = new Map();
@@ -753,5 +822,10 @@ export function renderCatalog(entities, mentions, maxChars = 60000) {
   const shared = [...byTag.values()].filter((t) => t.names.length > 1).sort((a, b) => b.names.length - a.names.length || a.tag.localeCompare(b.tag)).slice(0, 80);
   if (shared.length) sections.push(`### Index by tag\n${shared.map((t) => `- ${t.tag}: ${t.names.join(', ')}`).join('\n')}`);
 
-  return sections.join('\n\n');
+  return { text: sections.join('\n\n'), described: lines.size, named: entities.length - lines.size };
+}
+
+/** The index as text, for the Archivist's instructions. */
+export function renderCatalog(entities, mentions, maxChars = INDEX_CHARS) {
+  return catalogIndex(entities, mentions, maxChars).text;
 }

@@ -9,7 +9,11 @@ import { buildIndex } from '../../extension/src/shared/search.js';
 import {
   buildExtractionPrompt,
   buildReviewPrompt,
+  catalogIndex,
   chunkArchive,
+  EXTRACTION_SYSTEM,
+  inBrief,
+  INDEX_CHARS,
   SORTS,
   computeMentions,
   countConnections,
@@ -161,38 +165,121 @@ test('mentions are found under every name, with plurals, possessives and small w
   assert.deepEqual(mentions.get(baron.id).sample.map((d) => d.author), ['Bob', 'Carol', 'Alice'], 'a few mentions spread over time are kept as samples');
 });
 
-test('the catalog is rendered for the Archivist by kind, most mentioned first', () => {
+test('the Archivist is given an index: the names, what each entry is in a line, and its connections', () => {
   const entries = entriesFrom(LOG);
   const index = buildIndex(entries[0].messages);
   const catalog = [
     makeEntity({ name: 'Blackwater Keep', kind: 'place' }),
-    makeEntity({ name: 'The Baron', kind: 'npc', aliases: ['Lord Vey'], tags: ['noble', 'enemy'], summary: 'Rules the keep and wants the amulet.', links: [{ to: 'Blackwater Keep', relation: 'rules' }] }),
-    makeEntity({ name: 'Shade', kind: 'character', tags: ['rogue', 'Enemy'], summary: 'A rogue.', links: [{ to: 'Carol', relation: 'played by' }] }),
+    makeEntity({
+      name: 'The Baron',
+      kind: 'npc',
+      aliases: ['Lord Vey'],
+      tags: ['noble', 'enemy'],
+      summary: 'Lord of the keep, hungry for the amulet. Has thrown the party out twice and keeps a griffon in the stables.',
+      links: [{ to: 'Blackwater Keep', relation: 'rules' }],
+    }),
+    makeEntity({ name: 'Shade', kind: 'character', aliases: ['the Shadow'], tags: ['rogue', 'Enemy'], summary: 'A rogue.', links: [{ to: 'Carol', relation: 'played by' }] }),
     makeEntity({ name: 'Carol', kind: 'player' }),
   ];
-  const text = renderCatalog(catalog, computeMentions(catalog, index));
+  const mentions = computeMentions(catalog, index);
+  const text = renderCatalog(catalog, mentions);
   assert.equal(
     text,
     [
       '### Players',
-      '- Carol [2 mentions, 2024-03-12 to 2024-03-19]',
+      '- Carol',
       '',
       '### Player characters',
-      '- Shade {rogue, Enemy}: A rogue. played by Carol. [2 mentions, 2024-03-12 to 2024-03-19]',
+      '- Shade (also: the Shadow): A rogue | played by Carol',
       '',
       '### Non-player characters',
-      '- The Baron (also: Lord Vey) {noble, enemy}: Rules the keep and wants the amulet. rules Blackwater Keep. [3 mentions, 2024-03-12 to 2024-03-19]',
+      '- The Baron (also: Lord Vey): Lord of the keep, hungry for the amulet | rules Blackwater Keep',
       '',
       '### Places',
-      '- Blackwater Keep [1 mention, 2024-03-12 to 2024-03-12]',
+      '- Blackwater Keep',
       '',
       '### Index by tag',
       '- enemy: The Baron, Shade',
     ].join('\n'),
   );
-  const trimmed = renderCatalog(catalog, computeMentions(catalog, index), 150);
-  assert.ok(trimmed.includes('- The Baron (also: Lord Vey) {noble, enemy}: Rules the keep'), 'the most-mentioned entry keeps its full line');
-  assert.match(trimmed, /### Also in the catalog \(less mentioned; names only, to save space\)\n[^\n]*Shade \{rogue, Enemy\}[^\n]*Blackwater Keep/, 'the rest are still listed by name, with their tags');
+  assert.ok(!/griffon|thrown/.test(text), 'the rest of a description is left out');
+  assert.ok(!/\{|mentions?,|\d{4}-\d{2}-\d{2}/.test(text), 'and so are the tags on each entry, the mention counts and the dates');
+  assert.deepEqual({ ...catalogIndex(catalog, mentions), text: null }, { text: null, described: 4, named: 0 });
+  assert.equal(INDEX_CHARS, 18000, 'by default the lines get about 18,000 characters between them');
+
+  // When the lines would not fit, the most mentioned keep theirs.
+  const tight = catalogIndex(catalog, mentions, 100);
+  assert.deepEqual([tight.described, tight.named], [1, 3]);
+  assert.equal(
+    tight.text,
+    [
+      '### Non-player characters',
+      '- The Baron (also: Lord Vey): Lord of the keep, hungry for the amulet | rules Blackwater Keep',
+      '',
+      '### Also in the catalog (less mentioned; names only)',
+      'Players: Carol',
+      'Player characters: Shade (also: the Shadow)',
+      'Places: Blackwater Keep',
+      '',
+      '### Index by tag',
+      '- enemy: The Baron, Shade',
+    ].join('\n'),
+    'the rest are listed by kind, under every name they go by',
+  );
+  assert.equal(renderCatalog([], null), '');
+});
+
+test('what an entry is, in one line: the first sentence of its description', () => {
+  const brief = (summary, tags) => inBrief({ summary, tags });
+  assert.equal(brief('A rogue. Carries two daggers. Wanted in three cities.'), 'A rogue');
+  assert.equal(brief('Rules the keep and wants the amulet.'), 'Rules the keep and wants the amulet');
+  assert.equal(brief('No full stop at all'), 'No full stop at all');
+  assert.equal(brief('  Spread over\n two lines.  Then more. '), 'Spread over two lines');
+  assert.equal(brief('Is she alive? Nobody knows.'), 'Is she alive');
+  // A full stop that does not end the sentence.
+  assert.equal(brief('Assistant to Dr. Malen at St. Aurel. Lives above the shop.'), 'Assistant to Dr. Malen at St. Aurel');
+  assert.equal(brief('J. R. Hale, mayor of Tarn. Elected twice.'), 'J. R. Hale, mayor of Tarn');
+  assert.equal(brief('Worth 3.5 gold at most. Cheap.'), 'Worth 3.5 gold at most');
+  assert.equal(brief('Known to the party as "the Smith." Works in Tarn.'), 'Known to the party as "the Smith"');
+  assert.equal(brief('A scholar (retired). Lives alone.'), 'A scholar (retired)');
+  // A long sentence is cut at a word.
+  const long = brief('A wandering knight of the old northern order who has sworn seven separate oaths to seven separate lords, none of whom agree. More.');
+  assert.equal(long, 'A wandering knight of the old northern order who has sworn seven separate oaths to seven separate…');
+  assert.ok(long.length <= 101);
+  assert.equal(inBrief({ summary: 'One two three four five six.' }, 12), 'One two…');
+  assert.equal(inBrief({ summary: 'Unbreakablewordthatgoeson forever.' }, 10), 'Unbreakabl…');
+  // Nothing written about it: its tags say what it is.
+  assert.equal(brief('', ['smith', 'Tarn']), 'smith, Tarn');
+  assert.equal(brief('', []), '');
+  assert.equal(inBrief({}), '');
+  assert.match(EXTRACTION_SYSTEM, /The first sentence says only what the thing is/, 'Claude is asked to write the first sentence for this use');
+});
+
+test("an entry's line connects it to at most six others, the most mentioned first, under their own names", () => {
+  const others = ['Ada', 'Bram', 'Cole', 'Dara', 'Edda', 'Finn', 'Gil', 'Hob'].map((name) => makeEntity({ name, kind: 'npc', aliases: name === 'Ada' ? ['the Duchess'] : [] }));
+  const hub = makeEntity({
+    name: 'Tessa',
+    kind: 'character',
+    summary: 'A bard.',
+    links: [
+      { to: 'Hob', relation: 'owes' },
+      { to: 'the Duchess', relation: 'serves' }, // another name for Ada
+      { to: 'Ada', relation: 'spies on' },
+      { to: 'ada', relation: 'Serves' }, // said already
+      { to: 'Ada', relation: 'fears' }, // a third way: left out
+      { to: 'Tessa', relation: 'is' }, // itself
+      { to: 'Someone Unlisted', relation: 'seeks' },
+      ...['Gil', 'Finn', 'Edda', 'Dara', 'Cole', 'Bram'].map((to) => ({ to, relation: 'knows' })),
+    ],
+  });
+  const loner = makeEntity({ name: 'Wick', kind: 'npc', links: [{ to: 'Someone Unlisted', relation: 'seeks' }, { to: 'Tessa', relation: 'follows' }] });
+  // Ada is mentioned most, Hob least.
+  const mentions = new Map([[hub.id, { count: 90 }], [loner.id, { count: 1 }], ...others.map((e, i) => [e.id, { count: 40 - i }])]);
+  const lines = renderCatalog([hub, loner, ...others], mentions).split('\n');
+  assert.ok(lines.includes('- Tessa: A bard | serves, spies on Ada; knows Bram; knows Cole; knows Dara; knows Edda; knows Finn'), lines.join('\n'));
+  assert.ok(lines.includes('- Wick | follows Tessa; seeks Someone Unlisted'), 'a name with no entry of its own is given as written, after the ones that have');
+  assert.ok(lines.includes('- Ada (also: the Duchess)'));
+  assert.equal(lines.indexOf('- Hob'), lines.indexOf('- Ada (also: the Duchess)') + 7, 'entries of a kind stay in order of mentions');
 });
 
 test('the request to Claude carries the catalog so far and the next portion', () => {

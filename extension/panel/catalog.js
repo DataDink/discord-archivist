@@ -1,6 +1,6 @@
 // The panel's side of the campaign catalog: loading and saving it, having
 // Claude build or update it from the archive, checking it for names it missed,
-// and turning it into text for the Archivist. The rules themselves live in
+// and turning it into the index the Archivist is given. The rules themselves live in
 // src/shared/catalog.js.
 
 import { rpc } from './rpc.js';
@@ -11,6 +11,7 @@ import { completeWithClaudeCode } from './claude-code.js';
 import {
   EXTRACTION_SYSTEM,
   buildExtractionPrompt,
+  catalogIndex,
   buildReviewPrompt,
   chunkArchive,
   computeMentions,
@@ -19,7 +20,6 @@ import {
   mergeEntries,
   normalizeName,
   parseExtraction,
-  renderCatalog,
   seedPlayers,
   tagsOf,
 } from '../src/shared/catalog.js';
@@ -63,11 +63,23 @@ export function mentionsFor(archive, record) {
   return archive.cache.mentions.map;
 }
 
+/**
+ * The index of the catalog that the Archivist is given: { text, described, named }.
+ * Remembered until the catalog or archive changes.
+ */
+export function indexFor(archive, record) {
+  const stamp = `${record.updatedAt}|${record.entities.length}`;
+  if (archive.cache.catalogIndex?.stamp !== stamp) {
+    archive.cache.catalogIndex = { stamp, index: catalogIndex(record.entities, mentionsFor(archive, record)) };
+  }
+  return archive.cache.catalogIndex.index;
+}
+
 /** The catalog as text for the Archivist, or '' when the campaign has none. */
 export async function catalogTextFor(campaignId, archive) {
   const record = await loadCatalog(campaignId);
   if (!record.entities.length) return '';
-  return renderCatalog(record.entities, mentionsFor(archive, record));
+  return indexFor(archive, record).text;
 }
 
 /** What a build would read, so the cost can be shown before starting. */

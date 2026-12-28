@@ -338,6 +338,9 @@ try {
   check(/1\. The Hermit \(npc\): Warned the party about the amulet\./.test(reviewRuns[1].prompt) && named('The Hermit').tags.join() === 'hermit', 'an entry that came back without tags was sent for tagging');
   check(named('The Baron').tags.join() === 'noble,Blackwater', 'entries carry tags');
   check(argAfter(catalogRun, '--effort') === 'low' && catalogRun.maxThinking === '4000' && argAfter(catalogRun, '--tools') === '', 'catalog building runs with light thinking and no tools');
+  check(/The first sentence says only what the thing is/.test(catalogRun.system), 'Claude is asked to open each description with what the thing is, for the index');
+  const indexNote = await panelFrame().evaluate(() => document.querySelector('.view:not([hidden]) .index-note')?.textContent || '');
+  check(/^With every question the Archivist gets an index of this catalog, about [\d.]+k? tokens: for each entry its names, the first sentence of its description and its main connections\.$/.test(indexNote), 'the tab says what the Archivist is given of the catalog, and how much that is', indexNote);
 
   const baronRow = await panelFrame().evaluate(() => {
     const row = [...document.querySelectorAll('.entity-row')].find((r) => r.querySelector('.entity-name')?.textContent.startsWith('The Baron'));
@@ -437,6 +440,7 @@ try {
   step('Catalog: an entry can be corrected by hand');
 
   await clickByText('.entity.open button', 'Edit');
+  check(/The Archivist is given the names, the first sentence of the description and the main connections\./.test(await panelFrame().evaluate(() => document.querySelector('.entity-form .form-note')?.textContent || '')), 'the form says which part of an entry the Archivist is given');
   await setValue('.entity-form textarea[aria-label="Summary"]', 'Baron Aldric Vey, lord of Blackwater Keep. Corrected by the GM.');
   await clickByText('.entity-form button', 'Save');
   await waitFor(async () => (await catalogOf()).entities.find((e) => e.name === 'The Baron')?.edited === true, { what: 'the corrected entry to be saved' });
@@ -462,7 +466,10 @@ try {
   check(/Let me check the archive\./.test(searched) && /After searching \(search_messages, read_messages, write_note, delete_note\)/.test(searched) && /amulet/.test(searched), 'Claude Code reached the archive lookups and answered from a real search result', searched);
   check(/1 lookup/.test(await lastMeta()), 'the answer shows it used one lookup', await lastMeta());
   const run2 = chatRuns()[1];
-  check(run2.system.includes('## Catalog of people, places and things') && /- The Baron \(also: His Lordship\) \{noble, Blackwater\}: Baron Aldric Vey, lord of Blackwater Keep\. Corrected by the GM\. rules Blackwater Keep\. \[\d+ mentions, /.test(run2.system) && /### Index by tag\n- Blackwater: /.test(run2.system), 'the Archivist is given the catalog, with aliases, tags, connections, mention counts and a tag index', run2.system.slice(run2.system.indexOf('## Catalog'), run2.system.indexOf('## Catalog') + 500));
+  const catalogSent = run2.system.slice(run2.system.indexOf('## Catalog of people, places and things'), run2.system.indexOf('## What is archived'));
+  check(run2.system.includes('## Catalog of people, places and things') && catalogSent.includes('\n- The Baron (also: His Lordship): Baron Aldric Vey, lord of Blackwater Keep | rules Blackwater Keep\n') && /### Index by tag\n- Blackwater: /.test(catalogSent), 'the Archivist is given the catalog as an index: names, what each entry is in a line, its connections, and a tag index', catalogSent.slice(0, 1600));
+  check(catalogSent.includes('\n- The Amulet (also: cursed amulet): Wanted by the Baron; said to be cursed | hidden by Carol\n') && catalogSent.includes('\n- Carol: Hid the amulet in her boot\n'), 'every entry is there in that form', catalogSent.slice(0, 1600));
+  check(!catalogSent.includes('Corrected by the GM') && !/\{noble|\d+ mentions?,/.test(catalogSent) && /It is brief on purpose and it is not a record/.test(catalogSent), 'the rest of a description, the tags on each entry and the mention counts are left out, and the Archivist is told to go to the messages for more');
   check(argAfter(run2, '--allowedTools') === `mcp__archive__search_messages,mcp__archive__read_messages,${NOTE_TOOLS_ALLOWED}` && argAfter(run2, '--tools') === '', 'only the two archive lookups and the two note tools are allowed');
   check(!run2.system.includes('Bob: The Baron greets') && /Activity calendar/.test(run2.system), 'the transcript itself is not sent in this mode');
   check(run2.prompt.includes('Earlier in this conversation') && run2.prompt.includes(subQuestion) && run2.prompt.includes('demanded the amulet'), 'the earlier exchange is passed along');
