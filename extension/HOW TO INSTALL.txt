@@ -62,9 +62,18 @@ GOOD TO KNOW
   into your question. It can read the message a reply or a link points to,
   as long as that message is in the same campaign's archive.
 
+- Want the Archivist to remember something? Tell it: "Remember that Wren
+  plays Pell", or "when we say the incident we mean the fire at the inn". It
+  keeps short notes of its own for each campaign and has them at hand in
+  every later conversation, even after a new chat, a rescan or a catalog
+  rebuild. It also notes things by itself now and then, and says so when it
+  does. You can read the notes, and remove any of them, in the Library tab
+  under "The Archivist's own notes". Nothing is posted to Discord.
+
 - Someone in your group already scanned the channels? Ask them for a backup
   file (Settings > Back up) and use Settings > Restore from backup. You skip
-  the slow first scan entirely.
+  the slow first scan entirely. (A backup also carries the catalog, the
+  notes you wrote for the Archivist and the Archivist's own notes.)
 
 
 UPDATING

@@ -6,6 +6,7 @@ import { cancelSignIn, checkBridge, openSignInPage, refreshLibrary, saveSettings
 import { MODELS, describeError, testApiKey } from './claude.js';
 import { CC_MODELS } from './claude-code.js';
 import { forgetCatalogs } from './catalog.js';
+import { forgetNotes } from './notes.js';
 import { confirmDialog, exportDialog, toast } from './ui.js';
 
 const KEYS_URL = 'https://platform.claude.com/settings/keys';
@@ -200,8 +201,9 @@ export function subscriptionSetup() {
 async function buildBackup(report) {
   const { campaigns, channels } = await rpc('state');
   const catalogs = await rpc('catalog.all');
+  const notes = await rpc('notes.all');
   const parts = [
-    `{"format":"discord-archivist-backup","version":1,"exportedAt":${Date.now()},"campaigns":${JSON.stringify(campaigns)},"channels":${JSON.stringify(channels)},"catalogs":${JSON.stringify(catalogs)},"messages":[`,
+    `{"format":"discord-archivist-backup","version":1,"exportedAt":${Date.now()},"campaigns":${JSON.stringify(campaigns)},"channels":${JSON.stringify(channels)},"catalogs":${JSON.stringify(catalogs)},"notes":${JSON.stringify(notes)},"messages":[`,
   ];
   let count = 0;
   for (const channel of channels) {
@@ -234,7 +236,7 @@ async function importBackup(file, report) {
     throw new Error("That file isn't a Discord Archivist backup.");
   }
   report('Adding campaigns and channels…');
-  await rpc('import.meta', { campaigns: data.campaigns || [], channels: data.channels, catalogs: Array.isArray(data.catalogs) ? data.catalogs : [] });
+  await rpc('import.meta', { campaigns: data.campaigns || [], channels: data.channels, catalogs: Array.isArray(data.catalogs) ? data.catalogs : [], notes: Array.isArray(data.notes) ? data.notes : [] });
   let stored = 0;
   for (let i = 0; i < data.messages.length; i += IMPORT_CHUNK) {
     const result = await rpc('import.messages', { messages: data.messages.slice(i, i + IMPORT_CHUNK) });
@@ -243,6 +245,7 @@ async function importBackup(file, report) {
   }
   await rpc('import.finish', { channelIds: data.channels.map((c) => c.id) });
   forgetCatalogs();
+  forgetNotes();
   await refreshLibrary();
   return stored;
 }
@@ -480,6 +483,7 @@ export function createSettingsView() {
       ),
       importStatusEl,
       h('p', { class: 'help' }, 'A backup is one file with everything archived so far. Someone else in your group can restore it instead of scanning the same channels again.'),
+      h('p', { class: 'help' }, "It also holds each campaign's catalog, your notes for the Archivist and the Archivist's own notes (both are in the Library tab), so look those over before passing a backup on. Saved chats are not included."),
       h(
         'div',
         { style: { marginTop: '14px' } },
@@ -491,7 +495,7 @@ export function createSettingsView() {
             onclick: async () => {
               const ok = await confirmDialog({
                 title: 'Delete everything?',
-                body: 'All campaigns, archived messages, catalogs and saved chats will be deleted from this computer. Nothing changes in Discord. Your API key and settings are kept.',
+                body: "All campaigns, archived messages, catalogs, saved chats and the Archivist's own notes will be deleted from this computer. Nothing changes in Discord. Your API key and settings are kept.",
                 confirmLabel: 'Delete everything',
                 danger: true,
               });
@@ -499,6 +503,7 @@ export function createSettingsView() {
               try {
                 await rpc('data.wipe');
                 forgetCatalogs();
+                forgetNotes();
                 await refreshLibrary();
                 toast('Archive deleted.');
               } catch (error) {

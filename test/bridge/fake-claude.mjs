@@ -2,7 +2,9 @@
 // A stand-in for the Claude Code CLI, for tests. It answers the handful of
 // invocations the bridge makes, in the same output format as the real thing,
 // without contacting anyone. In search mode it behaves like a real MCP client:
-// it starts the configured archive server and calls a tool on it.
+// it starts the configured archive server and calls a tool on it. Asked to
+// "Remember that ..." or to "Forget the note about ...", it calls the note
+// tools the same way, when it has been allowed them.
 //
 // FAKE_CLAUDE_MODE:  ok (default) | logged-out | expired | revoked | limit | slow | login-fails
 // FAKE_CLAUDE_STATE: a file that, while it exists, overrides the mode with its
@@ -170,7 +172,24 @@ if (mode === 'slow') {
 }
 
 const searching = String(flag('--allowedTools') || '').includes('mcp__archive__search_messages');
-if (system.includes('reference catalog')) {
+const mayNote = String(flag('--allowedTools') || '').includes('mcp__archive__write_note');
+// The question itself: the last thing in the prompt before the "(Sent ...)" line.
+const asked = prompt.replace(/\n\n\(Sent [^\n]*\)\s*$/, '').trim().split('\n').pop();
+const remember = /^Remember that (.+?)\.?$/i.exec(asked);
+const forget = /^Forget the note about (.+?)\.?$/i.exec(asked);
+if (mayNote && (remember || forget)) {
+  // Keeping notes: "Remember that <key> is <text>." saves one; "Forget the note about <key>." removes it.
+  const [, key, text] = remember ? /^(.+?) (?:is|are) (.+)$/.exec(remember[1]) || [null, remember[1].slice(0, 40), remember[1]] : [null, forget[1], null];
+  const name = remember ? 'write_note' : 'delete_note';
+  const input = remember ? { key, text: `${key} is ${text}.`, source: 'the user' } : { key };
+  textMessage('One moment.', true);
+  emit({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_fake_note', name: `mcp__archive__${name}`, input }] }, parent_tool_use_id: null });
+  const done = await callArchiveTool(name, input);
+  emit({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_fake_note', content: done.text }] }, parent_tool_use_id: null });
+  const answer = `${done.text} (Tools: ${done.tools.join(', ')}.)`;
+  textMessage(answer, false);
+  result({ result: answer, num_turns: 2 });
+} else if (system.includes('reference catalog')) {
   // Catalog building: reply with entries for what this portion of the logs mentions,
   // wrapped in prose and a code fence the way a real reply sometimes is.
   const entries = [];

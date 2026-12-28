@@ -5,6 +5,8 @@ import { rpc } from './rpc.js';
 import { channelsOf, parseDiscordLocation, refreshLibrary, saveSettings, scanProgress, setTab, state } from './store.js';
 import { confirmDialog, exportDialog, promptDialog, toast } from './ui.js';
 import { fullTranscript, loadArchive, readyChannels, renderOverview } from './archive.js';
+import { applyNoteOps, cachedNotes, loadNotes } from './notes.js';
+import { dayKey } from '../src/shared/transcript.js';
 
 const NEW_CAMPAIGN = '__new__';
 const MAX_THREADS_SHOWN = 25;
@@ -30,6 +32,7 @@ export function createLibraryView() {
   const ui = {
     openChannels: new Set(),
     openNotes: new Set(),
+    openOwnNotes: new Set(), // campaigns whose list of the Archivist's own notes is unfolded
     addChoice: null,
     addName: null,
     adding: null, // channel id currently being added
@@ -401,6 +404,69 @@ export function createLibraryView() {
       .catch((error) => toast(error.message, 'error'));
   }
 
+  /** What the Archivist has noted for itself about a campaign. It writes them; here they can be read and removed. */
+  function ownNotes(campaign) {
+    const record = cachedNotes(campaign.id);
+    const list = record?.notes || [];
+    const chevron = icon('chevron', 13);
+    chevron.classList.add('chev');
+    return h(
+      'details',
+      {
+        class: 'notes own-notes',
+        open: ui.openOwnNotes.has(campaign.id),
+        ontoggle: (event) => {
+          if (event.target.open) ui.openOwnNotes.add(campaign.id);
+          else ui.openOwnNotes.delete(campaign.id);
+        },
+      },
+      h('summary', null, chevron, `The Archivist’s own notes (${record ? (list.length ? formatCount(list.length) : 'none yet') : '…'})`),
+      list.length
+        ? h(
+            'ul',
+            { class: 'own-note-list' },
+            list.map((note) =>
+              h(
+                'li',
+                null,
+                h(
+                  'div',
+                  { class: 'grow' },
+                  h('div', { class: 'own-note-key' }, note.key),
+                  h('div', { class: 'own-note-text' }, note.text),
+                  h('div', { class: 'own-note-meta' }, `As of ${dayKey(note.at)}${note.source ? ` · from ${note.source}` : ''}`),
+                ),
+                h(
+                  'button',
+                  {
+                    class: 'icon-btn danger',
+                    type: 'button',
+                    title: 'Remove this note',
+                    'aria-label': `Remove the note ${note.key}`,
+                    onclick: async () => {
+                      const ok = await confirmDialog({
+                        title: `Remove the note “${note.key}”?`,
+                        body: 'The Archivist will no longer know this in later conversations, unless it works it out again.',
+                        confirmLabel: 'Remove',
+                        danger: true,
+                      });
+                      if (ok) run(() => applyNoteOps(campaign.id, [{ op: 'delete', key: note.key }]), 'Note removed.');
+                    },
+                  },
+                  icon('trash', 15),
+                ),
+              ),
+            ),
+          )
+        : null,
+      h(
+        'p',
+        { class: 'help' },
+        'The Archivist writes these itself, to remember from one conversation to the next what it has learned: something you told it, what a nickname means, where a fact is recorded. They are kept on this computer, apart from the archived messages and the catalog, so a rescan, a catalog rebuild or a new chat leaves them alone. To change one, ask the Archivist, or remove it here.',
+      ),
+    );
+  }
+
   function exportTranscript(campaign) {
     exportDialog({
       title: `Export “${campaign.name}”`,
@@ -553,6 +619,7 @@ export function createLibraryView() {
       ),
       channels.length ? h('ul', { class: 'channels' }, channels.map((c) => channelItem(c, campaign))) : null,
       notes,
+      ownNotes(campaign),
     );
   }
 
@@ -606,15 +673,26 @@ export function createLibraryView() {
   function signature() {
     const { sync } = state.lib;
     const clock = sync.holdUntil ? Math.floor(Date.now() / 10000) : Math.floor(Date.now() / 60000);
-    return JSON.stringify([state.lib, state.location.href, state.location.title, state.settings.activeCampaignId, clock]);
+    const noted = state.lib.campaigns.map((c) => {
+      const record = cachedNotes(c.id);
+      return record ? [record.updatedAt, record.notes.length] : null;
+    });
+    return JSON.stringify([state.lib, state.location.href, state.location.title, state.settings.activeCampaignId, clock, noted]);
   }
 
   el.addEventListener('focusout', () => {
     if (deferred) setTimeout(() => update(), 0);
   });
 
+  const notesAsked = new Set(); // campaigns whose notes have been asked for; a failure is tried again after a while, not on every redraw
+
   function update() {
     if (state.tab !== 'library') return;
+    for (const campaign of state.lib.campaigns) {
+      if (cachedNotes(campaign.id) || notesAsked.has(campaign.id)) continue;
+      notesAsked.add(campaign.id);
+      loadNotes(campaign.id).catch(() => setTimeout(() => notesAsked.delete(campaign.id), 10000));
+    }
     const next = signature();
     if (next === lastSignature && !deferred) return;
     // Don't rebuild underneath someone who is typing.

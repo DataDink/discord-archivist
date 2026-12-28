@@ -13,11 +13,13 @@
 //     its own login exactly as it does in a terminal. When signing in again,
 //     the only thing passed along is the address of Claude's sign-in page.
 //   - It gives Claude no access to your files, shell or the web: every built-in
-//     tool is switched off. For large campaigns it offers only the two archive
-//     lookup tools (see archive-mcp.mjs).
+//     tool is switched off. It offers only the Archivist's own tools (see
+//     archive-mcp.mjs): the two archive lookups for large campaigns, and the
+//     two tools for keeping notes.
 //   - It keeps nothing: the question and archive text live in a private
 //     temporary folder that is deleted when the run ends, and Claude Code is
-//     told not to save the session.
+//     told not to save the session. A note Claude saves is passed back to the
+//     panel, which is what stores it.
 //
 // Messages use Chrome's native-messaging framing: a 4-byte length, then JSON.
 
@@ -26,8 +28,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isNoteTool } from '../src/shared/notes.js';
 
-const BRIDGE_VERSION = 2; // 2: can start Claude Code's sign-in
+const BRIDGE_VERSION = 3; // 2: can start Claude Code's sign-in. 3: offers the note tools
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = process.env.DISCORD_ARCHIVIST_HOME || path.join(os.homedir(), '.discord-archivist');
 const MAX_TURNS = 16;
@@ -207,11 +210,27 @@ async function ask(request, entries) {
   fs.writeFileSync(systemFile, String(request.system || ''), { mode: 0o600 });
 
   const searching = request.mode === 'search';
+  // The panel sends the Archivist's notes as they stand when Claude may keep notes.
+  const noting = Array.isArray(request.notes);
+  const noteLog = path.join(workDir, 'note-changes.jsonl');
   const mcp = { mcpServers: {} };
-  if (searching) {
-    const archiveFile = path.join(workDir, 'archive.json');
-    fs.writeFileSync(archiveFile, JSON.stringify({ campaign: request.campaign || null, entries }), { mode: 0o600 });
-    mcp.mcpServers.archive = { type: 'stdio', command: process.execPath, args: [path.join(HERE, 'archive-mcp.mjs'), archiveFile] };
+  const allowed = [];
+  if (searching || noting) {
+    const serverArgs = [path.join(HERE, 'archive-mcp.mjs')];
+    if (searching) {
+      const archiveFile = path.join(workDir, 'archive.json');
+      fs.writeFileSync(archiveFile, JSON.stringify({ campaign: request.campaign || null, entries }), { mode: 0o600 });
+      serverArgs.push('--archive', archiveFile);
+      allowed.push('mcp__archive__search_messages', 'mcp__archive__read_messages');
+    }
+    if (noting) {
+      const notesFile = path.join(workDir, 'notes.json');
+      fs.writeFileSync(notesFile, JSON.stringify(request.notes), { mode: 0o600 });
+      fs.writeFileSync(noteLog, '', { mode: 0o600 });
+      serverArgs.push('--notes', notesFile, '--note-log', noteLog);
+      allowed.push('mcp__archive__write_note', 'mcp__archive__delete_note');
+    }
+    mcp.mcpServers.archive = { type: 'stdio', command: process.execPath, args: serverArgs };
   }
   fs.writeFileSync(mcpFile, JSON.stringify(mcp), { mode: 0o600 });
 
@@ -229,7 +248,7 @@ async function ask(request, entries) {
     '--strict-mcp-config',
     '--mcp-config', mcpFile,
   ];
-  if (searching) args.push('--allowedTools', 'mcp__archive__search_messages,mcp__archive__read_messages');
+  if (allowed.length) args.push('--allowedTools', allowed.join(','));
   if (request.model) args.push('--model', String(request.model));
   // How hard Claude should think. Reading tasks such as building the catalog ask for less.
   if (['low', 'medium', 'high', 'max'].includes(request.effort)) args.push('--effort', request.effort);
@@ -249,7 +268,34 @@ async function ask(request, entries) {
   let spawnError = null;
   let signInFailed = false;
 
+  // The note tools write each change they accept to a file; pass on what is new
+  // in it, so the panel can store the change. Only whole lines are taken.
+  let noteLogRead = 0;
+  const passOnNotes = () => {
+    if (!noting) return;
+    let log;
+    try {
+      log = fs.readFileSync(noteLog);
+    } catch {
+      return;
+    }
+    const end = log.lastIndexOf(0x0a) + 1;
+    if (end <= noteLogRead) return;
+    const lines = log.subarray(noteLogRead, end).toString('utf8').split('\n');
+    noteLogRead = end;
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        send({ type: 'note', op: JSON.parse(line) });
+      } catch {
+        // not a change we can read: skip it
+      }
+    }
+  };
+
   const onEvent = (event) => {
+    // A tool's result has come back, or a new message begins: anything noted is on file by now.
+    if (event.type === 'user' || event.type === 'assistant' || event.type === 'result') passOnNotes();
     if (event.type === 'system' && event.subtype === 'init') {
       model = event.model || null;
       send({ type: 'started', model });
@@ -270,8 +316,9 @@ async function ask(request, entries) {
       if (event.error === 'authentication_failed') signInFailed = true;
       for (const block of event.message?.content || []) {
         if (block.type === 'tool_use') {
-          lookups++;
-          send({ type: 'tool', name: String(block.name || '').replace(/^mcp__archive__/, ''), input: block.input || {} });
+          const name = String(block.name || '').replace(/^mcp__archive__/, '');
+          if (!isNoteTool(name)) lookups++;
+          send({ type: 'tool', name, input: block.input || {} });
         }
       }
     } else if (event.type === 'result') {
@@ -310,6 +357,7 @@ async function ask(request, entries) {
     finish({ type: 'error', code: 'cancelled', message: 'Stopped.' });
     return;
   }
+  passOnNotes();
 
   const hitTurnLimit = result?.subtype === 'error_max_turns';
   if (result && (!result.is_error || hitTurnLimit)) {

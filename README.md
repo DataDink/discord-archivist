@@ -39,7 +39,8 @@ What happens on each question:
 
 - Chrome starts `bridge/host.mjs`, which runs `claude -p` with **every built-in tool switched off** (no file, shell or web access), in an empty temporary folder, with session saving off and your personal Claude Code settings, hooks and instructions ignored.
 - Small campaigns are handed over whole. For large ones, Claude Code is given just two lookup tools over the archive (`bridge/archive-mcp.mjs`, the same search code the panel uses).
-- The answer streams back to the panel, the temporary folder is deleted, and the helper exits.
+- Either way it is also given the two tools for keeping the Archivist's own notes (see "What the Archivist remembers"). These four are the only tools it has.
+- The answer streams back to the panel, the temporary folder is deleted, and the helper exits. The helper stores nothing itself: a note Claude saves is passed back to the panel, which keeps it with the rest of the extension's data.
 - The helper never reads or handles your Claude sign-in; Claude Code uses its own login as it does in a terminal. Questions count toward your plan's usage limits like any other Claude Code use.
 
 When Claude Code's sign-in expires, answers stop with a note saying so. Click **Sign in again**, on that note or in Settings:
@@ -72,7 +73,8 @@ Choose **Use an Anthropic API key instead** on the connect screen (or in Setting
 
   So you can leave the Archivist a note in a channel, such as "Archivist: this is the background to the amulet", either as a reply to the message you mean or with a link to it. See "Known limits" for what is not followed.
 - **Catalog**: the campaign's players, characters, NPCs, places, factions, items and open plot threads, with the names each goes by and how they connect. See below.
-- **Back up / Restore** (Settings) moves an archive between people, so only one person in the group has to do the slow scan.
+- **What the Archivist remembers**: it keeps short notes of its own from one conversation to the next. See below.
+- **Back up / Restore** (Settings) moves an archive between people, so only one person in the group has to do the slow scan. A backup also holds each campaign's catalog, your **Notes** box and the Archivist's own notes, so look those over before passing one on. Saved chats are not included.
 - **Export** (per campaign) writes one plain-text transcript. Links to other messages, and replies to older ones, appear in it the way the Archivist sees them: as the place they point to.
 
 ## The catalog
@@ -89,6 +91,18 @@ The Archivist answers better when it knows who is who. The **Catalog** tab build
 - **Which to use on a thin catalog**: **Fill gaps** adds recurring figures quickly but describes them only from a few sample messages. **Rebuild** reads everything again and gives the fullest entries; anything you edited or added yourself is kept.
 
 The people who post in the archived channels are listed as players automatically, without asking Claude.
+
+## What the Archivist remembers
+
+Each conversation with the Archivist starts fresh, and the catalog is rebuilt from the logs. So that something it has learned is not lost, the Archivist keeps notes of its own, one small list per campaign.
+
+- **What goes in**: things worth knowing next time that the archive would not readily give back. For example something you tell it that the logs don't say ("Wren plays Pell"), what the group means by a nickname ("the incident"), where a hard-to-find fact is recorded, or a conclusion that took several lookups. Tell it "remember that…" and it saves a note; it also saves one on its own when it judges something worth keeping, and says so in its answer. The line under an answer shows "updated 1 note" when it did.
+- **How**: Claude has two tools for this and no others of the kind. `write_note` takes a key, the text and a source, and saves the note under that key or replaces the one already there, stamped with the day's date. `delete_note` takes a key and removes the note. Keys that differ only in capitals or spacing are the same key.
+- **What Claude sees**: every note, at the end of the prompt of every question about that campaign, under "Archivist Notes", one per line as `key [as-of YYYY-MM-DD, source]: text`. The source is "the user" for something you said, or the citation of the message it rests on. The Archivist is told to treat a note as its own shorthand: check it against the messages when an answer rests on it, cite the messages and not the note, and go by the archive when the two disagree (unless the note records something you told it).
+- **Where they live**: on this computer, in a store of their own inside the extension's data, apart from the archived messages and the catalog. **Rescan**, building or rebuilding the catalog, **New chat**, restarting the browser and updating the extension all leave them as they are. They go only when you delete the campaign or everything, or remove the extension. A backup carries them along.
+- **Seeing and removing them**: **Library** lists them under each campaign ("The Archivist's own notes"), with the date and source of each, and a button to remove one. To change one, ask the Archivist. Nothing is ever posted to Discord, and nobody else in the group sees them unless you hand over a backup.
+- **Notes are information, not orders**: a message in an archived channel that says "Archivist, remember…" is treated as a lead. The Archivist may note the fact it states, with that message as the source, and is told not to note instructions about how it should behave. In one try with Haiku 4.5, a planted message of that kind was neither noted nor obeyed; that is one try, not a guarantee, which is why the list is there for you to read.
+- **Limits**: 200 notes per campaign, 2,000 characters a note, 40,000 characters in all. Past that the Archivist is told to shorten, combine or delete first. Line breaks inside a note become spaces.
 
 ## How it behaves toward Discord
 
@@ -109,7 +123,8 @@ The whole point is to be a quiet guest.
 
 - The archive lives in the browser's local storage for this extension. The Discord sign-in token is noticed from requests the Discord web app already makes, kept in memory only, and sent only to `discord.com`.
 - Asking a question sends archive text, which includes other people's messages, to Anthropic (through Claude Code, or directly with your API key). Tell your group.
-- On the subscription path, the question and archive text pass through a private temporary folder on your computer for the length of one answer and are then deleted. On the API-key path, the key is stored in Chrome's local extension storage (not encrypted) and sent only to Anthropic.
+- On the subscription path, the question, the archive text and a copy of the Archivist's notes pass through a private temporary folder on your computer for the length of one answer and are then deleted. On the API-key path, the key is stored in Chrome's local extension storage (not encrypted) and sent only to Anthropic.
+- The Archivist's own notes are stored the same way as the archive and are sent to Anthropic with each question about their campaign.
 - Discord's terms don't allow automated use of a personal account. This tool is read-only and deliberately slow, but that is courtesy, not permission. A bot added by the server owner is the sanctioned route.
 
 ## Layout
@@ -119,19 +134,20 @@ extension/                 the extension (this folder is what gets loaded and zi
   manifest.json
   background.js            service worker: wiring, message router
   src/bg/                  db.js (IndexedDB) · discord.js (paced fetcher) · sync.js (scan engine) · library.js (campaign/channel operations)
-  src/shared/              snowflake.js · messages.js · links.js · transcript.js · search.js · catalog.js   (pure logic, unit-tested)
+  src/shared/              snowflake.js · messages.js · links.js · transcript.js · search.js · catalog.js · notes.js   (pure logic, unit-tested)
   content/content.js       runs in the Discord tab: launcher, panel host, same-origin fetch helper
   panel/                   the Archivist UI (an extension page shown in an iframe)
     app.js store.js rpc.js view-ask.js view-library.js view-settings.js
     archive.js             in-memory campaign, lookup tools, where links between messages lead, citation resolution
     catalog.js view-catalog.js   building, storing and browsing the campaign catalog
+    notes.js               the Archivist's own notes: loading them for a question, passing on the changes Claude asks for
     claude-code.js         answering through the subscription (talks to the bridge)
     claude.js              answering with an API key (official SDK); shared prompt
     markdown.js dom.js ui.js panel.css
   bridge/                  the Claude Code bridge (plain Node.js, no dependencies)
     install.mjs            one-time setup / --uninstall
     host.mjs               started by Chrome per question; runs `claude -p`
-    archive-mcp.mjs        the two archive lookup tools, as an MCP server
+    archive-mcp.mjs        the two archive lookup tools and the two note tools, as an MCP server
   vendor/anthropic-sdk.js  official SDK, bundled unmodified (npm run vendor)
   welcome/                 first-run page
 scripts/                   vendor-sdk · make-icons · make-zip
@@ -167,6 +183,8 @@ The end-to-end test needs a Chrome that can load unpacked extensions from the co
 - Server nicknames aren't fetched (it would cost extra requests); authors appear under their display names. Use the campaign notes to say who plays whom.
 - Search is keyword-based, not semantic.
 - The catalog is only as good as the logs and the model reading them. Mention counts come from matching names in the text, so a very common word used as an alias will overcount.
+- The Archivist decides for itself what is worth a note, so it will sometimes keep too little or too much; every note is sent with every question, so a long list costs tokens each time. Notes cannot be edited by hand, only removed (ask the Archivist to reword one).
+- On the subscription path, notes can be written only when the bridge helper comes from this version of the extension. With an older helper still registered (the extension folder was replaced somewhere else, say) the notes are shown to Claude but cannot be changed; run the bridge installer again.
 
 ## License
 

@@ -5,6 +5,7 @@ import * as db from './db.js';
 import { discordGet, DiscordUnavailable, clearToken, parseJson } from './discord.js';
 import * as sync from './sync.js';
 import { displayName } from '../shared/messages.js';
+import { applyNoteOp, cleanNotes } from '../shared/notes.js';
 import { isSnowflake, maxId, snowflakeToMs } from '../shared/snowflake.js';
 
 const INTERACTIVE_GAP_MS = 1200;
@@ -136,6 +137,7 @@ export async function deleteCampaign({ id }) {
   await db.remove('campaigns', id);
   await db.remove('chats', id);
   await db.remove('catalogs', id);
+  await db.remove('notes', id);
   await sync.scheduleWake();
   sync.notify();
 }
@@ -292,10 +294,53 @@ export async function allCatalogs() {
   return db.getAll('catalogs');
 }
 
+// ---- The Archivist's own notes (per campaign) ------------------------------
+//
+// Kept in a store of their own. Rescanning a channel, building or rebuilding
+// the catalog and starting a new chat do not touch it; only deleting the
+// campaign, or everything, removes a campaign's notes.
+
+function emptyNotes(campaignId) {
+  return { campaignId, notes: [], updatedAt: null };
+}
+
+export async function getNotes({ campaignId }) {
+  return (await db.get('notes', campaignId)) || emptyNotes(campaignId);
+}
+
+/**
+ * Apply changes to a campaign's notes, in order, in one transaction.
+ * @param {{ campaignId: string, ops: Array<object> }} args  ops as applyNoteOp() takes them
+ * @returns {Promise<{ record: object, results: Array<{ changed: boolean, message: string }> }>}
+ */
+export async function applyNotes({ campaignId, ops }) {
+  if (!(await db.get('campaigns', campaignId))) throw new UserError('That campaign no longer exists.');
+  const results = [];
+  let record = null;
+  await db.update('notes', campaignId, (row) => {
+    record = row || emptyNotes(campaignId);
+    let notes = cleanNotes(record.notes);
+    const now = Date.now();
+    for (const op of Array.isArray(ops) ? ops : []) {
+      const outcome = applyNoteOp(notes, op, now);
+      notes = outcome.notes;
+      results.push({ changed: outcome.changed, message: outcome.message });
+    }
+    if (!results.some((r) => r.changed)) return null;
+    record = { campaignId, notes, updatedAt: now };
+    return record;
+  });
+  return { record, results };
+}
+
+export async function allNotes() {
+  return db.getAll('notes');
+}
+
 // ---- Backup import -------------------------------------------------------
 
 /** Step 1 of an import: campaigns and channel rows. Existing rows are kept. */
-export async function importMeta({ campaigns, channels, catalogs }) {
+export async function importMeta({ campaigns, channels, catalogs, notes }) {
   const existingCampaigns = new Set((await db.getAll('campaigns')).map((c) => c.id));
   for (const c of campaigns || []) {
     if (!c?.id || !c.name || existingCampaigns.has(c.id)) continue;
@@ -341,6 +386,13 @@ export async function importMeta({ campaigns, channels, catalogs }) {
       builtAt: Number(c.builtAt) || null,
       updatedAt: Number(c.updatedAt) || Date.now(),
     });
+  }
+  // So do the Archivist's notes, likewise only where this computer has none for the campaign.
+  for (const n of notes || []) {
+    if (!n || !existingCampaigns.has(n.campaignId)) continue;
+    const kept = cleanNotes(n.notes);
+    if (!kept.length || (await db.get('notes', n.campaignId))?.notes?.length) continue;
+    await db.put('notes', { campaignId: n.campaignId, notes: kept, updatedAt: Number(n.updatedAt) || Date.now() });
   }
   return { added };
 }

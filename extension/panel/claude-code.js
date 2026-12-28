@@ -10,6 +10,7 @@
 
 import { describeToolCall, explainLinksIn } from './archive.js';
 import { buildSystem, historyPairs, sentStamp } from './claude.js';
+import { describeNoteCall, isNoteTool } from '../src/shared/notes.js';
 
 const HOST_NAME = 'com.discord_archivist.bridge';
 const ARCHIVE_CHUNK = 1500; // messages per piece when handing the archive to the helper
@@ -43,7 +44,7 @@ function connectionProblem(detail) {
  * Is everything in place to answer through Claude Code?
  * @returns {Promise<{ installed: boolean, claudeFound: boolean, loggedIn: boolean, ok: boolean,
  *   problem: null|'not-installed'|'broken'|'claude-not-found'|'not-logged-in', detail?: string,
- *   version?: string|null, plan?: string|null, method?: string|null, canSignIn?: boolean }>}
+ *   version?: string|null, plan?: string|null, method?: string|null, canSignIn?: boolean, canNote?: boolean }>}
  */
 export function bridgeStatus() {
   return new Promise((resolve) => {
@@ -86,6 +87,8 @@ export function bridgeStatus() {
         // Signing in from the panel needs a helper that knows how (version 2 on) and a
         // Claude Code with the "auth" commands (one that could report its sign-in).
         canSignIn: claudeFound && Number(message.bridge) >= 2 && !!message.auth,
+        // Keeping notes needs a helper that offers the note tools (version 3 on).
+        canNote: Number(message.bridge) >= 3,
       });
     });
     port.onDisconnect.addListener(() => {
@@ -122,7 +125,7 @@ function slimChannel(channel) {
  * One run of the helper: optional pieces of archive first, then a single request.
  * Resolves with what Claude Code wrote; rejects with a BridgeError.
  */
-function runBridge({ request, pieces = [], signal, onText = () => {}, onStatus = () => {} }) {
+function runBridge({ request, pieces = [], signal, onText = () => {}, onStatus = () => {}, onNote = () => {} }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new BridgeError('cancelled'));
@@ -162,8 +165,15 @@ function runBridge({ request, pieces = [], signal, onText = () => {}, onStatus =
         onStatus(null);
         onText(text);
       } else if (message.type === 'tool') {
-        lookups++;
-        onStatus(`${describeToolCall(message.name, message.input)}…`);
+        if (isNoteTool(message.name)) {
+          onStatus(`${describeNoteCall(message.name, message.input)}…`);
+        } else {
+          lookups++;
+          onStatus(`${describeToolCall(message.name, message.input)}…`);
+        }
+      } else if (message.type === 'note') {
+        // A change to the Archivist's notes that the helper's note tool accepted.
+        if (message.op) onNote(message.op);
       } else if (message.type === 'result') {
         settle(resolve, {
           text: text.trim() ? text : message.text || '',
@@ -195,7 +205,7 @@ function runBridge({ request, pieces = [], signal, onText = () => {}, onStatus =
   });
 }
 
-async function askOnce({ model, archive, mode, turns, question, at, signal, onText, onStatus }) {
+async function askOnce({ model, archive, mode, turns, question, at, signal, onText, onStatus, notes = null }) {
   onStatus(mode === 'full' ? 'Handing the archive to Claude Code…' : 'Starting Claude Code…');
   const pieces = [];
   if (mode === 'search') {
@@ -215,10 +225,31 @@ async function askOnce({ model, archive, mode, turns, question, at, signal, onTe
     mode,
     model: model || null,
     campaign: { name: archive.campaign.name, notes: '' },
-    system: buildSystem(archive, mode).map((block) => block.text).join('\n\n'),
+    system: buildSystem(archive, mode, { noteTools: !!notes }).map((block) => block.text).join('\n\n'),
     prompt: buildPrompt(archive, turns, question, at),
   };
-  return { ...(await runBridge({ request, pieces, signal, onText, onStatus })), mode };
+  // With its notes as they stand, the helper offers Claude Code the two note tools.
+  if (notes) request.notes = Array.isArray(archive.notes) ? archive.notes : [];
+
+  // Each change the note tools accept is stored as it is reported, in order.
+  let noteChanges = 0;
+  let storing = Promise.resolve();
+  const onNote = (op) => {
+    storing = storing
+      .then(() => notes.apply(op))
+      .then((outcome) => {
+        if (outcome?.changed) noteChanges++;
+      })
+      .catch(() => {});
+  };
+  try {
+    const result = await runBridge({ request, pieces, signal, onText, onStatus, onNote: notes ? onNote : undefined });
+    await storing;
+    return { ...result, mode, noteChanges };
+  } catch (error) {
+    await storing; // what was noted before the failure is kept
+    throw error;
+  }
 }
 
 /**

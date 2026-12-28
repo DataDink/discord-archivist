@@ -573,6 +573,44 @@ details.notes[open] summary .chev {
 details.notes textarea {
   margin-top: 6px;
 }
+details.own-notes {
+  margin-top: 4px;
+}
+.own-note-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+}
+.own-note-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 0;
+  border-top: 1px solid var(--border);
+}
+.own-note-list li:first-child {
+  border-top: 0;
+}
+.own-note-list .grow {
+  min-width: 0;
+}
+.own-note-key {
+  font-weight: 600;
+  color: var(--text-strong);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.own-note-text {
+  font-size: 13px;
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
+.own-note-meta {
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
 
 .on-screen .target {
   display: flex;

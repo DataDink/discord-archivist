@@ -6,9 +6,13 @@
 //   campaigns  { id, name, notes, createdAt }
 //   chats      { campaignId, turns, updatedAt }    the saved conversation per campaign
 //   catalogs   { campaignId, entities, through }   the catalog of people, places and things per campaign
+//   notes      { campaignId, notes, updatedAt }    what the Archivist has noted for itself per campaign
+//
+// The notes have a store of their own on purpose: nothing that rescans a
+// channel or rebuilds a catalog goes near it.
 
 const DB_NAME = 'discord-archivist';
-const DB_VERSION = 2; // 2 added "catalogs"; existing data is kept
+const DB_VERSION = 3; // 2 added "catalogs", 3 added "notes"; existing data is kept
 
 let dbPromise = null;
 
@@ -23,6 +27,7 @@ function open() {
         if (!db.objectStoreNames.contains('campaigns')) db.createObjectStore('campaigns', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('chats')) db.createObjectStore('chats', { keyPath: 'campaignId' });
         if (!db.objectStoreNames.contains('catalogs')) db.createObjectStore('catalogs', { keyPath: 'campaignId' });
+        if (!db.objectStoreNames.contains('notes')) db.createObjectStore('notes', { keyPath: 'campaignId' });
       };
       request.onsuccess = () => {
         const db = request.result;
@@ -83,6 +88,21 @@ export async function remove(store, key) {
   const tx = db.transaction(store, 'readwrite');
   tx.objectStore(store).delete(key);
   await done(tx);
+}
+
+/**
+ * Read-modify-write one row of any store inside a single transaction. `mutate`
+ * gets the current row (undefined if there is none) and returns the row to
+ * store, or null to leave things as they are. Returns what `mutate` returned.
+ */
+export async function update(store, key, mutate) {
+  const db = await open();
+  const tx = db.transaction(store, 'readwrite');
+  const objectStore = tx.objectStore(store);
+  const next = mutate(await wrap(objectStore.get(key)));
+  if (next) objectStore.put(next);
+  await done(tx);
+  return next;
 }
 
 /**
@@ -163,7 +183,7 @@ export async function deleteMessages(channelId) {
 
 export async function wipeAll() {
   const db = await open();
-  const stores = ['channels', 'messages', 'campaigns', 'chats', 'catalogs'];
+  const stores = ['channels', 'messages', 'campaigns', 'chats', 'catalogs', 'notes'];
   const tx = db.transaction(stores, 'readwrite');
   for (const s of stores) tx.objectStore(s).clear();
   await done(tx);

@@ -276,7 +276,26 @@ export async function startMockServer() {
       }
       const last = body.messages[body.messages.length - 1];
       const hasToolResult = Array.isArray(last.content) && last.content.some((b) => b.type === 'tool_result');
-      if (body.tools && !hasToolResult) {
+      const offered = (body.tools || []).map((t) => t.name);
+      // "Remember that <key> is <text>." is answered by saving a note, when the note tools are offered.
+      const asked = Array.isArray(last.content) ? last.content.find((b) => b.type === 'text')?.text || '' : String(last.content || '');
+      const remember = /^Remember that (.+?) is (.+?)\.?$/.exec(asked);
+      if (remember && offered.includes('write_note') && !hasToolResult) {
+        return sse(
+          res,
+          messageEvents(
+            body.model,
+            [
+              { type: 'text', text: 'I will keep that in mind.' },
+              { type: 'tool_use', id: 'toolu_mock_note', name: 'write_note', input: { key: remember[1], text: `${remember[1]} is ${remember[2]}.`, source: 'the user' } },
+            ],
+            'tool_use',
+          ),
+        );
+      }
+      const noteResult = hasToolResult ? last.content.find((b) => b.type === 'tool_result' && b.tool_use_id === 'toolu_mock_note') : null;
+      if (noteResult) return sse(res, messageEvents(body.model, [{ type: 'text', text: `Noted. ${noteResult.content}` }], 'end_turn'));
+      if (offered.includes('search_messages') && !hasToolResult) {
         return sse(
           res,
           messageEvents(

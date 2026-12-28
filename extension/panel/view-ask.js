@@ -6,6 +6,7 @@ import { activeCampaign, channelsOf, checkBridge, claudeReady, saveSettings, sca
 import { renderMarkdown } from './markdown.js';
 import { ensureArchive as loadCampaignArchive, readyChannels, resolveCitation } from './archive.js';
 import { catalogTextFor } from './catalog.js';
+import { applyNoteOps, loadNotes } from './notes.js';
 import { MODELS, ask, chooseMode, describeError } from './claude.js';
 import { CC_FULL_LIMIT_TOKENS, askClaudeCode, describeBridgeError, prettyModel } from './claude-code.js';
 import { createKeyForm, signInAndTell, subscriptionSetup } from './view-settings.js';
@@ -86,6 +87,8 @@ export function createAskView() {
     if (meta.model) parts.push(model ? model.label.replace('Claude ', '') : prettyModel(meta.model));
     if (meta.mode === 'full') parts.push('read the whole archive');
     else if (meta.mode === 'search') parts.push(`${meta.lookups || 0} lookup${meta.lookups === 1 ? '' : 's'}`);
+    // The Archivist saved, replaced or removed notes of its own; they are listed in the Library tab.
+    if (meta.notes) parts.push(`updated ${meta.notes} note${meta.notes === 1 ? '' : 's'}`);
     if (meta.usage) {
       const totalIn = (meta.usage.input || 0) + (meta.usage.cacheRead || 0) + (meta.usage.cacheWrite || 0);
       parts.push(`${formatTokens(totalIn)} tokens in${meta.usage.cacheRead ? ` (${formatTokens(meta.usage.cacheRead)} cached)` : ''}, ${formatTokens(meta.usage.output || 0)} out`);
@@ -317,9 +320,15 @@ export function createAskView() {
       // The catalog of people, places and things, if this campaign has one.
       archive.catalogText = await catalogTextFor(campaign.id, archive).catch(() => '');
       const viaSubscription = state.settings.backend !== 'api';
+      // What the Archivist noted for itself in earlier conversations, and the means to add to it.
+      // (A bridge helper from an older copy of the extension has no note tools; the notes are then read-only.)
+      const noted = await loadNotes(campaign.id, { fresh: true }).catch(() => null);
+      archive.notes = noted ? noted.notes : null;
+      const canNote = !!noted && (!viaSubscription || !!state.bridge.info?.canNote);
+      const notes = canNote ? { apply: async (op) => (await applyNoteOps(campaign.id, [op]))[0] } : null;
       const choice = chooseMode(archive, state.settings.readMode, viaSubscription ? CC_FULL_LIMIT_TOKENS : undefined);
       if (choice.mode === 'full' && fullRefusedFor === archive.signature) choice.mode = 'search';
-      const request = { archive, mode: choice.mode, turns: session.turns, question, at, signal: controller.signal, onText, onStatus };
+      const request = { archive, mode: choice.mode, turns: session.turns, question, at, signal: controller.signal, onText, onStatus, notes };
       const result = viaSubscription
         ? await askClaudeCode({ ...request, model: state.settings.ccModel })
         : await ask({ ...request, apiKey: state.settings.apiKey, model: state.settings.model });
@@ -343,7 +352,7 @@ export function createAskView() {
           ? 'Claude Code could not take the whole archive in one go, so the Archivist searched it instead.'
           : 'This API key could not send the whole archive in one request (new accounts often have a low per-minute limit), so the Archivist searched it instead.';
       }
-      const answer = { role: 'assistant', text: result.text, at: Date.now(), meta: { mode: result.mode, model: result.model, usage: result.usage, lookups: result.lookups, truncated: !!result.truncated } };
+      const answer = { role: 'assistant', text: result.text, at: Date.now(), meta: { mode: result.mode, model: result.model, usage: result.usage, lookups: result.lookups, notes: result.noteChanges || 0, truncated: !!result.truncated } };
       session.turns.push({ role: 'user', text: question, at }, answer);
       session.pendingNodes = null;
       rpc('chat.set', { campaignId: campaign.id, turns: session.turns }).catch(() => {});

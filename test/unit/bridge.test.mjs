@@ -113,6 +113,105 @@ test('archive lookup server speaks MCP and runs the real search', async () => {
   assert.ok(!withLink.includes('discord.com/channels'));
 });
 
+/** Talk to the MCP server the way Claude Code does: one request per line, then read every reply. */
+async function mcpSession(args, requests) {
+  const child = spawn(process.execPath, [path.join(bridgeDir, 'archive-mcp.mjs'), ...args], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let out = '';
+  child.stdout.on('data', (c) => (out += c));
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 'init', method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } } })}\n`);
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+  requests.forEach((request, i) => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: i + 1, ...request })}\n`));
+  child.stdin.end();
+  await new Promise((resolve) => child.on('close', resolve));
+  const replies = new Map(out.trim().split('\n').map((l) => JSON.parse(l)).map((m) => [m.id, m]));
+  return requests.map((_, i) => replies.get(i + 1));
+}
+const call = (name, args) => ({ method: 'tools/call', params: { name, arguments: args } });
+const said = (reply) => reply.result.content[0].text;
+
+test('note tools over MCP: accepted changes are put on record for the panel, refused ones are not', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'da-mcp-notes-'));
+  const notesFile = path.join(dir, 'notes.json');
+  const noteLog = path.join(dir, 'note-changes.jsonl');
+  const archiveFile = path.join(dir, 'archive.json');
+  fs.writeFileSync(notesFile, JSON.stringify([{ key: 'who plays whom', text: 'Alice plays Pell.', source: 'the user', at: Date.parse('2026-12-01T10:00:00Z') }]));
+  fs.writeFileSync(noteLog, '');
+  fs.writeFileSync(archiveFile, JSON.stringify({ campaign: { name: 'Test', notes: '' }, entries: sampleEntries() }));
+  const logged = () => fs.readFileSync(noteLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const noteArgs = ['--notes', notesFile, '--note-log', noteLog];
+
+  // Given only notes, it offers only the note tools: this is what whole-archive questions get.
+  const first = await mcpSession(noteArgs, [
+    { method: 'tools/list' },
+    call('write_note', { key: 'the incident', text: 'The fire at the\nGilded Stag.', source: '#session-logs 2024-03-12 19:42' }),
+    call('write_note', { key: 'Who Plays Whom', text: 'Alice plays Pell; Bob plays Dorn.', source: 'the user' }),
+    call('write_note', { key: 'no source', text: 'x' }),
+    call('write_note', { key: 'empty', text: '  ', source: 'the user' }),
+    call('delete_note', { key: 'never written' }),
+    call('search_messages', { query: 'baron' }),
+  ]);
+  assert.deepEqual(first[0].result.tools.map((t) => t.name), ['write_note', 'delete_note']);
+  assert.ok(first[0].result.tools.every((t) => t.inputSchema?.type === 'object'));
+  assert.equal(said(first[1]), 'Saved the note "the incident".');
+  assert.equal(said(first[2]), 'Replaced the note "Who Plays Whom".', 'a note that was there when the question was asked is replaced');
+  assert.equal(first[3].result.isError, true, 'input that does not fit the tool is reported, not run');
+  assert.match(said(first[4]), /Not saved: the note has no text/);
+  assert.match(said(first[5]), /no note is saved under "never written"\. The saved keys are: "Who Plays Whom", "the incident"\./);
+  assert.equal(first[6].result.isError, true, 'without an archive there are no lookups');
+  assert.deepEqual(logged(), [
+    { op: 'write', key: 'the incident', text: 'The fire at the\nGilded Stag.', source: '#session-logs 2024-03-12 19:42' },
+    { op: 'write', key: 'Who Plays Whom', text: 'Alice plays Pell; Bob plays Dorn.', source: 'the user' },
+  ]);
+
+  // Given an archive as well, it offers all four. Started again during the same question, it
+  // knows what was already changed.
+  const second = await mcpSession(['--archive', archiveFile, ...noteArgs], [{ method: 'tools/list' }, call('delete_note', { key: 'THE INCIDENT' }), call('search_messages', { query: 'baron' })]);
+  assert.deepEqual(second[0].result.tools.map((t) => t.name), ['search_messages', 'read_messages', 'write_note', 'delete_note']);
+  assert.equal(said(second[1]), 'Deleted the note "the incident".');
+  assert.match(said(second[2]), /Bob: The Baron greets us coldly/);
+  assert.deepEqual(logged()[2], { op: 'delete', key: 'THE INCIDENT' });
+  assert.equal(JSON.parse(fs.readFileSync(notesFile, 'utf8')).length, 1, 'the notes file itself is only read');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('bridge: Claude Code keeps notes through the note tools, and each change is passed back to the panel', async () => {
+  const system = 'You are the Archivist.\n\n===== #session-logs (Test Server) =====\n-- Tue 2024-03-12 --\n19:42 Bob: The Baron greets us coldly and demands the amulet.';
+  const notes = [{ key: 'who plays whom', text: 'Alice plays Pell.', source: 'the user', at: Date.parse('2026-12-01T10:00:00Z') }];
+  const { messages, runs } = await runHost([{ type: 'ask', mode: 'full', system, prompt: "Remember that the Baron's first name is Aldric.\n\n(Sent Fri 2026-12-25 at 10:00.)", notes }]);
+
+  const op = { op: 'write', key: "the Baron's first name", text: "the Baron's first name is Aldric.", source: 'the user' };
+  assert.deepEqual(messages.find((m) => m.type === 'tool'), { type: 'tool', name: 'write_note', input: { key: op.key, text: op.text, source: op.source } });
+  assert.deepEqual(messages.filter((m) => m.type === 'note'), [{ type: 'note', op }], 'the accepted change is reported once');
+  const types = messages.map((m) => m.type);
+  assert.ok(types.indexOf('note') > types.indexOf('tool') && types.indexOf('note') < types.indexOf('result'), 'after the call, before the answer ends');
+  const result = messages[messages.length - 1];
+  assert.equal(result.type, 'result');
+  assert.equal(result.text, `Saved the note "the Baron's first name". (Tools: write_note, delete_note.)`);
+  assert.equal(result.lookups, 0, 'keeping a note is not counted as a lookup');
+
+  // In whole-archive mode the note tools are the only tools there are.
+  const args = runs[0].args;
+  assert.equal(args[args.indexOf('--allowedTools') + 1], 'mcp__archive__write_note,mcp__archive__delete_note');
+  assert.equal(args[args.indexOf('--tools') + 1], '');
+  assert.ok(!fs.existsSync(path.dirname(runs[0].cwd)), 'the scratch folder, with its copy of the notes, is deleted afterwards');
+
+  // In search mode they come on top of the lookups. A change the tool refuses is not passed back.
+  const entries = sampleEntries();
+  const searched = await runHost([
+    { type: 'archive', entry: { channel: entries[0].channel, label: entries[0].label }, messages: entries[0].messages },
+    { type: 'ask', mode: 'search', system: 'You are the Archivist.', prompt: 'Forget the note about the incident.', campaign: { name: 'Test', notes: '' }, notes },
+  ]);
+  const searchArgs = searched.runs[0].args;
+  assert.equal(searchArgs[searchArgs.indexOf('--allowedTools') + 1], 'mcp__archive__search_messages,mcp__archive__read_messages,mcp__archive__write_note,mcp__archive__delete_note');
+  assert.equal(searched.messages.filter((m) => m.type === 'note').length, 0);
+  assert.match(searched.messages[searched.messages.length - 1].text, /Nothing was deleted: no note is saved under "the incident"\. The saved keys are: "who plays whom"\./);
+
+  // A question that does not come with notes gets no note tools (catalog building, for one).
+  const plain = await runHost([{ type: 'ask', mode: 'full', system, prompt: 'Remember that the sky is blue.' }]);
+  assert.ok(!plain.runs[0].args.includes('--allowedTools'));
+  assert.ok(!plain.messages.some((m) => m.type === 'note' || m.type === 'tool'));
+});
+
 test('bridge reports Claude Code status without leaking account details', async () => {
   const { messages } = await runHost([{ type: 'status' }]);
   assert.equal(messages.length, 1);
@@ -282,9 +381,9 @@ async function approveInBrowser(signInPage) {
   return response.status;
 }
 
-test('bridge reports that it can sign in', async () => {
+test('bridge reports that it can sign in and offer the note tools', async () => {
   const { messages } = await runHost([{ type: 'status' }]);
-  assert.equal(messages[0].bridge, 2);
+  assert.equal(messages[0].bridge, 3);
 });
 
 test('signing in again: the bridge runs Claude Code’s own sign-in and hands over only the page to open', async () => {

@@ -100,6 +100,8 @@ const argAfter = (run, name) => run.args[run.args.indexOf(name) + 1];
 const chatRuns = () => fakeRuns().filter((run) => !run.system.includes('reference catalog'));
 const catalogRuns = () => fakeRuns().filter((run) => run.system.includes('reference catalog'));
 const catalogOf = async () => rpc('catalog.get', { campaignId: (await rpc('state')).campaigns[0].id });
+const notesOf = async () => (await rpc('notes.get', { campaignId: (await rpc('state')).campaigns[0].id })).notes;
+const NOTE_TOOLS_ALLOWED = 'mcp__archive__write_note,mcp__archive__delete_note';
 async function askInPanel(text) {
   await panelFrame().type('.composer textarea', text);
   await panelFrame().focus('.composer textarea');
@@ -298,7 +300,9 @@ try {
   const replied = server.data.messages[CH_LOGS][46];
   const replyLine = `${timeKey(Date.parse(replied.timestamp))} Bob (replying to Alice on ${dayKey(Date.parse(warned.timestamp))} ${timeKey(Date.parse(warned.timestamp))}: "The hermit warned us about the cursed amulet last week."): For the archivist: this is the warning we keep coming back to.`;
   check(run1.system.includes(replyLine), 'a reply to an older message tells Claude which message it answers', run1.system.slice(run1.system.indexOf('For the archivist') - 140, run1.system.indexOf('For the archivist') + 70));
-  check(argAfter(run1, '--tools') === '' && run1.args.includes('--no-session-persistence') && !run1.args.includes('--allowedTools') && run1.cwdEntries.length === 0, 'Claude Code ran with no tools, no saved session, in an empty folder');
+  check(argAfter(run1, '--tools') === '' && run1.args.includes('--no-session-persistence') && argAfter(run1, '--allowedTools') === NOTE_TOOLS_ALLOWED && run1.cwdEntries.length === 0, 'Claude Code ran with every built-in tool off (only the two note tools are allowed), no saved session, in an empty folder', run1.args);
+  const notesAt = run1.system.indexOf('## Archivist Notes');
+  check(notesAt > run1.system.indexOf('===== #lore (Test Server) =====') && run1.system.endsWith('(No notes are saved yet.)') && /write_note saves a note under a key/.test(run1.system.slice(notesAt)), "the prompt ends with the Archivist's own notes (none yet) and how to keep them", run1.system.slice(notesAt, notesAt + 200));
   check(posts().length === 0, 'nothing was sent with an API key');
   const subChip = await panelFrame().evaluate(() => {
     const el = document.querySelector('.cite');
@@ -455,17 +459,33 @@ try {
   await askInPanel(`Where is the amulet now? Start from ${linkedAddress}`);
   await waitFor(async () => (await answerCount()) === 2, { what: 'the searched answer from Claude Code' });
   const searched = await lastAnswer();
-  check(/Let me check the archive\./.test(searched) && /After searching \(search_messages, read_messages\)/.test(searched) && /amulet/.test(searched), 'Claude Code reached the archive lookups and answered from a real search result', searched);
+  check(/Let me check the archive\./.test(searched) && /After searching \(search_messages, read_messages, write_note, delete_note\)/.test(searched) && /amulet/.test(searched), 'Claude Code reached the archive lookups and answered from a real search result', searched);
   check(/1 lookup/.test(await lastMeta()), 'the answer shows it used one lookup', await lastMeta());
   const run2 = chatRuns()[1];
   check(run2.system.includes('## Catalog of people, places and things') && /- The Baron \(also: His Lordship\) \{noble, Blackwater\}: Baron Aldric Vey, lord of Blackwater Keep\. Corrected by the GM\. rules Blackwater Keep\. \[\d+ mentions, /.test(run2.system) && /### Index by tag\n- Blackwater: /.test(run2.system), 'the Archivist is given the catalog, with aliases, tags, connections, mention counts and a tag index', run2.system.slice(run2.system.indexOf('## Catalog'), run2.system.indexOf('## Catalog') + 500));
-  check(argAfter(run2, '--allowedTools') === 'mcp__archive__search_messages,mcp__archive__read_messages' && argAfter(run2, '--tools') === '', 'only the two archive lookups are allowed');
+  check(argAfter(run2, '--allowedTools') === `mcp__archive__search_messages,mcp__archive__read_messages,${NOTE_TOOLS_ALLOWED}` && argAfter(run2, '--tools') === '', 'only the two archive lookups and the two note tools are allowed');
   check(!run2.system.includes('Bob: The Baron greets') && /Activity calendar/.test(run2.system), 'the transcript itself is not sent in this mode');
   check(run2.prompt.includes('Earlier in this conversation') && run2.prompt.includes(subQuestion) && run2.prompt.includes('demanded the amulet'), 'the earlier exchange is passed along');
   check(run2.prompt.includes(`Where is the amulet now? Start from ${pointer}`) && !run2.prompt.includes('discord.com/channels'), 'a link pasted into the question is explained to Claude the same way', run2.prompt.slice(-400));
   check(/To follow a link pointer, or a reply to an older message, call read_messages/.test(run2.system) && /About links and replies:/.test(run2.system), 'and Claude is told how to follow such a pointer with the lookup tools');
   check(await panelFrame().evaluate((address) => [...document.querySelectorAll('.turn.user .bubble')].pop().textContent.endsWith(address), linkedAddress), 'while the panel still shows the question as it was typed');
   await panelFrame().evaluate(() => chrome.storage.local.set({ readMode: 'auto' }));
+  await sleep(500);
+
+  // ------------------------------------------------------------------------
+  step('Notes: the Archivist keeps what it is told, for later conversations');
+  check((await notesOf()).length === 0, 'no notes to begin with');
+  await askInPanel("Remember that the Baron's first name is Aldric.");
+  await waitFor(async () => (await answerCount()) === 3, { what: 'the answer after noting' });
+  check(/Saved the note "the Baron's first name"\. \(Tools: write_note, delete_note\.\)/.test(await lastAnswer()), "Claude Code reached the note tools (and, reading the whole archive, only those)", await lastAnswer());
+  const firstNote = { key: "the Baron's first name", text: "the Baron's first name is Aldric.", source: 'the user' };
+  // Once a note's time is known (`at`), it must stay exactly that.
+  const sameNote = (note, wanted) => !!note && note.key === wanted.key && note.text === wanted.text && note.source === wanted.source && (wanted.at ? note.at === wanted.at : Math.abs(note.at - Date.now()) < 60000);
+  const kept = await notesOf();
+  check(kept.length === 1 && sameNote(kept[0], firstNote), 'the note is stored by the extension, with its source and the time it was made', kept);
+  firstNote.at = kept[0].at;
+  check(/read the whole archive/.test(await lastMeta()) && /updated 1 note/.test(await lastMeta()), 'the answer says a note was updated', await lastMeta());
+  const firstNoteLine = `the Baron's first name [as-of ${dayKey(kept[0].at)}, the user]: the Baron's first name is Aldric.`;
 
   // ------------------------------------------------------------------------
   step('Signing in again: when Claude Code’s sign-in has expired, it is renewed from the panel');
@@ -473,7 +493,7 @@ try {
   await askInPanel('And who warned us about it?');
   await waitFor(async () => /sign-in has expired/.test(await panelText()), { what: 'the expired sign-in to be reported' });
   check(await panelFrame().evaluate(() => [...document.querySelectorAll('.notice button')].some((b) => b.textContent.trim() === 'Sign in again')), 'an answer that fails because the sign-in has expired offers to sign in again');
-  check((await answerCount()) === 2, 'and nothing is added to the conversation');
+  check((await answerCount()) === 3, 'and nothing is added to the conversation');
   const pagesBefore = (await browser.pages()).length;
   await clickByText('.notice button', 'Sign in again');
   // The panel moves to Settings and the helper starts Claude Code's own sign-in. Its page opens
@@ -500,8 +520,10 @@ try {
   await page.bringToFront();
   await clickByText('.tab', 'Ask');
   await clickByText('.notice button', 'Try again');
-  await waitFor(async () => (await answerCount()) === 3, { what: 'the answer after signing in again' });
+  await waitFor(async () => (await answerCount()) === 4, { what: 'the answer after signing in again' });
   check(/Baron demanded the amulet/.test(await lastAnswer()), 'and the question is answered once signed in again');
+  const afterNote = chatRuns().pop();
+  check(afterNote.system.endsWith(`\n\n${firstNoteLine}`) && afterNote.system.indexOf('## Archivist Notes') > afterNote.system.indexOf('===== #lore (Test Server) ====='), 'the note from before is now part of what Claude is given, as "key [as-of date, source]: text" at the end of the prompt', afterNote.system.slice(-200));
 
   // ------------------------------------------------------------------------
   step('Switching to an API key instead: a bad key is rejected, a good key is saved');
@@ -541,7 +563,7 @@ try {
   check(first.path.startsWith('/v1/messages') && first.headers.authorization === `Bearer ${API_KEY}` && first.headers['anthropic-version'] === '2026-10-21', 'sent with the saved key via the official SDK (current API version)', { path: first.path, version: first.headers['anthropic-version'] });
   check(String(first.headers['anthropic-beta']).includes('server-side-fallback-2026-07-01') && first.body.fallbacks === 'default' && first.body.betas === undefined, 'refusal fallback is enabled', { beta: first.headers['anthropic-beta'], fallbacks: first.body.fallbacks });
   check(first.body.model === 'claude-opus-5-5' && first.body.thinking?.type === 'adaptive' && first.body.output_config?.effort === 'medium' && first.body.stream === true, 'model, adaptive thinking, effort and streaming are set', { model: first.body.model, thinking: first.body.thinking, output_config: first.body.output_config });
-  check(first.body.tools === undefined, 'no tools in whole-archive mode');
+  check(first.body.tools?.map((t) => t.name).join() === 'write_note,delete_note' && first.body.tools.every((t) => t.eager_input_streaming === true), 'in whole-archive mode the only tools are the two note tools', first.body.tools);
   check(first.body.system.map((b) => b.text).join('\n').includes('## Catalog of people, places and things'), 'the catalog is included with API-key questions too');
   const systemText = first.body.system.map((b) => b.text).join('\n');
   check(systemText.includes('===== #session-logs (Test Server) =====') && systemText.includes('===== #lore (Test Server) ====='), 'both channels of the campaign are in the prompt');
@@ -553,7 +575,8 @@ try {
   check(systemText.includes(`${at(4)} DiceBot: \n  [embed] Stealth check - 1d20 + 3 = 17`), 'bot embeds are included', systemText.slice(systemText.indexOf('DiceBot') - 10, systemText.indexOf('DiceBot') + 120));
   check(systemText.includes('Hey @Bob, your turn.') && !systemText.includes('joined'), 'mentions are resolved to names');
   check(systemText.includes(`the background to all this is at ${pointer}`) && !systemText.includes('discord.com/channels'), 'links to earlier messages are pointers here too', systemText.slice(systemText.indexOf('Note for the archivist'), systemText.indexOf('Note for the archivist') + 260));
-  check(first.body.system[first.body.system.length - 1].cache_control?.type === 'ephemeral' && first.body.cache_control?.type === 'ephemeral', 'the archive part of the prompt is marked for caching');
+  check(first.body.system.length === 3 && first.body.system[1].cache_control?.type === 'ephemeral' && first.body.cache_control?.type === 'ephemeral', 'the archive part of the prompt is marked for caching');
+  check(!first.body.system[2].cache_control && first.body.system[2].text.startsWith('## Archivist Notes\n') && first.body.system[2].text.endsWith(`\n\n${firstNoteLine}`) && !first.body.system[1].text.includes('Archivist Notes'), 'the note made through the subscription survived the new chat and follows the cached part, so a new note does not cost a re-read of the archive', first.body.system[2].text.slice(-200));
   check(first.body.messages.length === 1 && first.body.messages[0].content[0].text === question, 'the question is sent as typed');
 
   step('Ask: citations jump to the message in Discord');
@@ -587,7 +610,7 @@ try {
   await waitFor(() => panelFrame().evaluate(() => document.querySelectorAll('.turn.assistant .meta').length === 2), { what: 'the second answer' });
   check(posts().length === 3, 'two more requests: one that asks for a lookup, one that answers', posts().length);
   const [, lookupRequest, answerRequest] = posts();
-  check(lookupRequest.body.tools?.length === 2 && lookupRequest.body.tools.every((t) => t.eager_input_streaming === true), 'both lookup tools are offered');
+  check(lookupRequest.body.tools?.map((t) => t.name).join() === 'search_messages,read_messages,write_note,delete_note' && lookupRequest.body.tools.every((t) => t.eager_input_streaming === true), 'both lookup tools are offered, with the two note tools');
   check(!lookupRequest.body.system.map((b) => b.text).join('\n').includes('Bob: The Baron greets') && /Activity calendar/.test(lookupRequest.body.system[1].text), 'search mode sends a calendar, not the whole transcript');
   check(lookupRequest.body.messages.length === 3 && lookupRequest.body.messages[0].content[0].text === question && typeof lookupRequest.body.messages[1].content === 'string' && lookupRequest.body.messages[1].content.includes('Baron'), 'the earlier exchange is sent as conversation history');
   check(lookupRequest.body.messages[2].content[0].text === `And where is the amulet now? See ${pointer}`, 'a link in the question is sent as a pointer into the archive', lookupRequest.body.messages[2].content[0].text);
@@ -600,6 +623,27 @@ try {
   const secondMeta = await panelFrame().evaluate(() => [...document.querySelectorAll('.turn.assistant .meta')].pop().innerText);
   check(/1 lookup/.test(secondMeta) && /tokens in/.test(secondMeta), 'the answer shows how it was produced', secondMeta);
   await shot('08-ask-search-mode');
+
+  // ------------------------------------------------------------------------
+  step('Notes: with an API key the Archivist keeps notes the same way');
+  const postsBeforeNote = posts().length;
+  await askInPanel('Remember that Rikka is the smith who keeps disagreeing with the party.');
+  await waitFor(() => panelFrame().evaluate(() => document.querySelectorAll('.turn.assistant .meta').length === 3), { what: 'the answer after noting' });
+  const [noteRequest, afterNoteRequest] = posts().slice(postsBeforeNote);
+  check(posts().length === postsBeforeNote + 2 && noteRequest.body.system[2].text.endsWith(firstNoteLine), 'two requests: one in which Claude saves the note, one that answers', posts().length - postsBeforeNote);
+  const noteTurn = afterNoteRequest.body.messages[afterNoteRequest.body.messages.length - 1];
+  const noteResult = noteTurn.content.find((b) => b.type === 'tool_result');
+  check(noteResult?.tool_use_id === 'toolu_mock_note' && !noteResult.is_error && noteResult.content === 'Saved the note "Rikka".', 'Claude is told the note was saved', noteResult);
+  check(afterNoteRequest.body.system[2].text === noteRequest.body.system[2].text, 'the prompt stays as it was for the rest of that answer');
+  const secondNote = { key: 'Rikka', text: 'Rikka is the smith who keeps disagreeing with the party.', source: 'the user' };
+  const twoNotes = await notesOf();
+  check(twoNotes.length === 2 && sameNote(twoNotes[0], firstNote) && sameNote(twoNotes[1], secondNote), 'both notes are stored, in the order they were made', twoNotes);
+  secondNote.at = twoNotes[1].at;
+  check(/I will keep that in mind\./.test(await lastAnswer()) && /Noted\. Saved the note "Rikka"\./.test(await lastAnswer()) && /0 lookups/.test(await lastMeta()) && /updated 1 note/.test(await lastMeta()), 'the answer says a note was updated, and saving it is not counted as a lookup', [await lastAnswer(), await lastMeta()]);
+  const notesKept = async (what) => {
+    const now = await notesOf();
+    check(now.length === 2 && sameNote(now[0], firstNote) && sameNote(now[1], secondNote), what, now);
+  };
 
   // ------------------------------------------------------------------------
   step('Incremental sync: only what is new is fetched');
@@ -629,6 +673,7 @@ try {
   const baronAfter = afterUpdate.entities.find((e) => e.name === 'The Baron');
   check(baronAfter.summary.startsWith('Baron Aldric Vey') && baronAfter.aliases.includes('Lord of the Keep') && baronAfter.tags.includes('appeased'), 'the corrected entry kept its text and gained the new alias and tag', baronAfter);
   check(afterUpdate.entities.some((e) => e.name === 'Return of the amulet' && e.kind === 'thread'), 'new entries were added');
+  await notesKept("checking for new messages and updating the catalog left the Archivist's notes as they were");
   await clickByText('.tab', 'Ask');
 
   // ------------------------------------------------------------------------
@@ -636,8 +681,9 @@ try {
   const beforeReload = server.log.discord.length;
   await page.reload({ waitUntil: 'load' });
   await openPanel();
-  await waitFor(() => panelFrame().evaluate(() => document.querySelectorAll('.turn.assistant').length === 2), { what: 'the saved conversation' });
+  await waitFor(() => panelFrame().evaluate(() => document.querySelectorAll('.turn.assistant').length === 3), { what: 'the saved conversation' });
   check(true, 'the conversation was restored');
+  await notesKept('and so were the notes');
   await sleep(5000);
   check(server.log.discord.length === beforeReload, 'reloading caused no Discord requests at all', server.log.discord.slice(beforeReload).map((r) => r.path));
 
@@ -650,11 +696,25 @@ try {
   await panelFrame().type('.composer textarea', 'Who is the hermit?');
   await panelFrame().focus('.composer textarea');
   await page.keyboard.press('Enter');
-  await waitFor(() => panelFrame().evaluate(() => document.querySelectorAll('.turn.assistant .meta').length === 3), { what: 'the answer after falling back' });
+  await waitFor(() => panelFrame().evaluate(() => document.querySelectorAll('.turn.assistant .meta').length === 4), { what: 'the answer after falling back' });
   const fallbackPosts = posts().slice(postsBefore);
-  check(fallbackPosts.length === 3 && fallbackPosts[0].body.tools === undefined && fallbackPosts[1].body.tools?.length === 2, 'the refused whole-archive request was followed by a search-mode request', fallbackPosts.map((r) => !!r.body.tools));
+  const toolsOf = (request) => (request.body.tools || []).map((t) => t.name).join();
+  check(fallbackPosts.length === 3 && toolsOf(fallbackPosts[0]) === 'write_note,delete_note' && toolsOf(fallbackPosts[1]) === 'search_messages,read_messages,write_note,delete_note', 'the refused whole-archive request was followed by a search-mode request', fallbackPosts.map(toolsOf));
   check(/could not send the whole archive/.test(await panelText()), 'the panel says why it searched instead');
   await shot('08b-fallback-note');
+
+  // ------------------------------------------------------------------------
+  step('Notes: rescanning a channel and starting a new chat leave them alone');
+  const loreScan = (await rpc('state')).channels.find((c) => c.id === CH_LORE).scanId;
+  const beforeRescan = historyRequests().length;
+  await rpc('channel.rescan', { channelId: CH_LORE });
+  const rescanned = await waitForChannel(CH_LORE, (c) => c.initialDone && c.sync === 'idle' && c.scanId !== loreScan, 'the rescan to finish');
+  const rescanRequests = historyRequests().slice(beforeRescan).map((r) => r.path);
+  check(rescanned.count === 29 && rescanRequests.includes(`/api/v9/channels/${CH_LORE}/messages?limit=100&after=0`), 'a rescan throws away the stored copy of a channel and downloads it again from the start', rescanRequests);
+  await notesKept('the notes are untouched by the rescan');
+  await clickByText('.context-line button', 'New chat');
+  await waitFor(async () => (await rpc('chat.get', { campaignId: (await rpc('state')).campaigns[0].id })).turns.length === 0, { what: 'the conversation to be cleared' });
+  await notesKept('and by clearing the conversation');
 
   // ------------------------------------------------------------------------
   step('Backup, wipe, restore');
@@ -664,6 +724,7 @@ try {
   const backupText = await panelFrame().evaluate(() => fetch(document.querySelector('.dialog a[download]').href).then((r) => r.text()));
   const backup = JSON.parse(backupText);
   check(backup.catalogs?.length === 1 && backup.catalogs[0].entities.some((e) => e.name === 'The Baron' && e.edited), 'the backup includes the catalog');
+  check(backup.notes?.length === 1 && backup.notes[0].notes.map((n) => n.key).join('|') === "the Baron's first name|Rikka", "and the Archivist's notes", backup.notes);
   check(backup.format === 'discord-archivist-backup' && backup.messages.length === 293 && !backupText.includes(API_KEY) && !backupText.includes(USER_TOKEN), 'the backup holds the archive and no credentials');
   const backupPath = path.join(outDir, 'backup.json');
   fs.writeFileSync(backupPath, backupText);
@@ -673,6 +734,7 @@ try {
   await clickByText('.dialog button', 'Delete everything');
   await waitFor(async () => (await rpc('state')).channels.length === 0, { what: 'the wipe' });
   check((await rpc('messages.page', { channelId: CH_LOGS, limit: 10 })).messages.length === 0, 'delete removes the stored messages');
+  check((await rpc('notes.all')).length === 0, "and the Archivist's notes");
 
   const beforeImport = server.log.discord.length;
   const fileInput = await panelFrame().$('input[type=file]');
@@ -683,8 +745,26 @@ try {
   const restoredCatalog = await catalogOf();
   check(restoredCatalog.entities.some((e) => e.name === 'The Baron' && e.edited) && restoredCatalog.entities.some((e) => e.name === 'Return of the amulet'), 'the catalog was restored with its corrections');
   check(restored.channels.find((c) => c.id === CH_LOGS).count === 264 && restored.channels.every((c) => c.initialDone && c.sync === 'idle'), 'restored channels are ready immediately', restored.channels.map((c) => [c.name, c.count, c.sync]));
+  await notesKept("the Archivist's notes were restored");
   await sleep(4000);
   check(server.log.discord.length === beforeImport, 'restoring a backup makes no Discord requests');
+
+  // ------------------------------------------------------------------------
+  step("Library: the Archivist's notes can be read, and removed one at a time");
+  await clickByText('.tab', 'Library');
+  await waitFor(async () => /The Archivist’s own notes \(2\)/.test(await panelText()), { what: 'the notes to be listed in the Library' });
+  await panelFrame().evaluate(() => document.querySelector('details.own-notes summary').click());
+  await waitFor(() => panelFrame().evaluate(() => document.querySelectorAll('details.own-notes[open] .own-note-list li').length === 2), { what: 'the list of notes to open' });
+  const listed = await panelFrame().evaluate(() => [...document.querySelectorAll('.own-note-list li')].map((li) => [li.querySelector('.own-note-key').textContent, li.querySelector('.own-note-text').textContent, li.querySelector('.own-note-meta').textContent]));
+  check(listed[0][0] === firstNote.key && listed[0][1] === firstNote.text && listed[0][2] === `As of ${dayKey(firstNote.at)} · from the user` && listed[1][0] === 'Rikka', 'each note is shown with its key, its text, its date and where it came from', listed);
+  await shot('08c-library-notes');
+  await panelFrame().evaluate(() => document.querySelector(`button[aria-label="Remove the note the Baron's first name"]`).click());
+  await clickByText('.dialog button', 'Remove');
+  await waitFor(async () => (await notesOf()).length === 1, { what: 'the note to be removed' });
+  const left = await notesOf();
+  check(sameNote(left[0], secondNote), 'removing a note removes just that one', left);
+  await waitFor(async () => /The Archivist’s own notes \(1\)/.test(await panelText()), { what: 'the list to show one note' });
+  check(await panelFrame().evaluate(() => !!document.querySelector('details.own-notes[open]') && document.querySelectorAll('.own-note-list li').length === 1), 'and the list stays open, showing what is left');
 
   // ------------------------------------------------------------------------
   step('Appearance: light theme follows Discord');
